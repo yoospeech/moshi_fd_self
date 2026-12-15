@@ -55,18 +55,28 @@ def acoustic_prompt_mask(
 def resolve_model_source(model: str, download_root: str) -> tuple[Path, str | None]:
     """Return the local model path and an optional repository to download."""
     requested = Path(model)
+    basename = model.rstrip("/").rsplit("/", 1)[-1]
+    repository = MODEL_REPOSITORIES.get(basename)
+    if repository is not None and (requested.parent.name == "models" or "/" not in model):
+        local_path = requested if requested.parent.name == "models" else Path(download_root) / basename
+        complete = (
+            (local_path / "config.json").is_file()
+            and (local_path / "tokenizer.json").is_file()
+            and (
+                any(local_path.glob("*.safetensors"))
+                or any(local_path.glob("pytorch_model*.bin"))
+            )
+        )
+        return local_path, None if complete else repository
     if requested.exists():
         return requested, None
-    basename = model.rstrip("/").rsplit("/", 1)[-1]
     local_path = Path(download_root) / basename
     if local_path.exists():
         return local_path, None
     if requested.parent.name == "models" or "/" not in model:
-        repository = MODEL_REPOSITORIES.get(basename)
-        if repository is None:
-            raise FileNotFoundError(
-                f"unknown local model alias {model!r}; pass an existing path or a Hugging Face repo ID"
-            )
+        raise FileNotFoundError(
+            f"unknown local model alias {model!r}; pass an existing path or a Hugging Face repo ID"
+        )
     else:
         repository = model
     return local_path, repository
@@ -75,6 +85,9 @@ def resolve_model_source(model: str, download_root: str) -> tuple[Path, str | No
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest")
+    parser.add_argument("--emiliaduplex-root", help="directory containing EmiliaDuplex Parquet files")
+    parser.add_argument("--emiliaduplex-use-turn-text", action="store_true",
+                        help="force-align supervised assistant turns instead of transcribing audio")
     parser.add_argument('--online-extraction', action='store_true')
     parser.add_argument('--extraction-batch-size', type=int, default=8)
     parser.add_argument('--alignment-model', default=COHERE_REPOSITORY)
@@ -507,9 +520,23 @@ def run_training() -> None:
         valid_loader = None
         target_steps = args.smoke_steps
     else:
-        if args.manifest is None:
-            raise SystemExit("--manifest is required unless --smoke-test is used")
-        if args.online_extraction:
+        if args.emiliaduplex_root:
+            from .emiliaduplex import EmiliaDuplexDataset
+
+            if not args.online_extraction:
+                raise SystemExit("--emiliaduplex-root requires --online-extraction")
+            dataset = EmiliaDuplexDataset(
+                args.emiliaduplex_root, tokenizer,
+                text_padding_id=config.text_padding_id,
+                text_epad_id=config.text_epad_id,
+                min_duration=args.min_duration,
+                max_duration=args.max_duration, limit=args.data_limit,
+                crop_seconds=args.crop_seconds,
+                use_turn_text=args.emiliaduplex_use_turn_text,
+            )
+        elif args.manifest is None:
+            raise SystemExit("--manifest or --emiliaduplex-root is required unless --smoke-test is used")
+        elif args.online_extraction:
             dataset = OnlineAudioDataset(
                 args.manifest, tokenizer, text_padding_id=config.text_padding_id,
                 text_epad_id=config.text_epad_id, limit=args.data_limit,

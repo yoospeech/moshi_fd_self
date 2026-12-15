@@ -16,6 +16,31 @@ Mono input is supported for inference, not for this paired training loader.
 
 ## Online JSONL
 
+### EmiliaDuplex Parquet input
+
+`--emiliaduplex-root /home/ysw/Documents/DB/EmiliaDuplex/validation` reads the
+`qa/**/*.parquet` files directly. Install the updated `requirements.txt` first.
+Use it with `--online-extraction`; no WAV export or JSONL manifest is needed.
+The loader scans duration metadata, then reads embedded stereo FLAC from the
+selected row group on demand. EmiliaDuplex channel 0 is the user and channel 1
+is the assistant. Both are resampled together from 16 kHz to 24 kHz, with
+their shared timing and overlaps preserved. The row language is passed to
+Cohere. By default Cohere transcribes the assistant audio. Add
+`--emiliaduplex-use-turn-text` to force-align the concatenated supervised
+assistant turn texts instead; check transcript fidelity before using this mode.
+
+Example:
+
+```bash
+python train_full_duplex.py \
+  --emiliaduplex-root /home/ysw/Documents/DB/EmiliaDuplex/validation \
+  --online-extraction --max-duration 200 --output runs/emiliaduplex
+```
+
+The current trainer still makes a random row split. Adjacent windows from the
+same `parent_session_id` can appear in both splits; use a grouped split for a
+trustworthy evaluation.
+
 The only required field is `audio_path`:
 
 ```jsonl

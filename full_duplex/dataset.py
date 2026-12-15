@@ -216,11 +216,14 @@ class OnlineAudioDataset(DailyTalkDataset):
     """Load stereo audio only; extraction runs in the parent training process."""
 
     def __init__(self, manifest, tokenizer, *, text_padding_id, text_epad_id,
-                 limit=None, crop_seconds=None):
+                 limit=None, crop_seconds=None, min_duration=5.0, max_duration=200.0):
         if limit is not None and limit < 1:
             raise ValueError('data-limit must be positive')
         if crop_seconds is not None and crop_seconds <= 0:
             raise ValueError('crop-seconds must be positive')
+        if not (math.isfinite(min_duration) and math.isfinite(max_duration)
+                and 0 <= min_duration <= max_duration and max_duration > 0):
+            raise ValueError('duration limits must satisfy 0 <= min-duration <= max-duration > 0')
         self.manifest = Path(manifest).resolve()
         self.root = self.manifest.parent
         self.tokenizer = tokenizer
@@ -232,11 +235,29 @@ class OnlineAudioDataset(DailyTalkDataset):
         with self.manifest.open(encoding='utf-8') as handle:
             rows = [json.loads(line) for line in handle if line.strip()]
         self.original_size = len(rows)
-        self.entries = rows[:limit] if limit else rows
-        self.filtered_hours = 0.0  # Durations are measured lazily, not pre-scanned.
-        self.rejected = {}
+        candidates = rows[:limit] if limit else rows
+        paths = []
+        for entry in candidates:
+            path = Path(entry.get('audio_path', entry.get('path', '')))
+            paths.append(path if path.is_absolute() else self.root / path)
+        # Scan file metadata before splitting/sampling so all ranks build the
+        # same index set. Never skip samples inside __getitem__ under DDP.
+        durations = sphn.durations([str(path) for path in paths])
+        self.entries = []
+        self.rejected = {'duration': 0}
+        for entry, path, duration in zip(candidates, paths, durations, strict=True):
+            if duration is None or not math.isfinite(duration) or duration <= 0:
+                raise ValueError(f'{path}: cannot determine a valid audio duration')
+            if not min_duration <= duration <= max_duration:
+                self.rejected['duration'] += 1
+                continue
+            self.entries.append({**entry, 'duration': float(duration)})
+        self.filtered_hours = sum(
+            min(entry['duration'], crop_seconds) if crop_seconds else entry['duration']
+            for entry in self.entries
+        ) / 3600
         if not self.entries:
-            raise ValueError('empty online manifest')
+            raise ValueError(f'empty online manifest after duration filtering: {self.manifest}')
 
     def __getitem__(self, index):
         entry = self.entries[index]

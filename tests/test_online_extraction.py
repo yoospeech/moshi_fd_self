@@ -18,13 +18,50 @@ class OnlineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             manifest = Path(root) / 'input.jsonl'
             manifest.write_text(json.dumps({'audio_path': 'sample.wav'}) + '\n')
-            dataset = OnlineAudioDataset(manifest, Mock(), text_padding_id=10, text_epad_id=11)
+            with patch('full_duplex.dataset.sphn.durations', return_value=[1.0]):
+                dataset = OnlineAudioDataset(manifest, Mock(), text_padding_id=10,
+                                             text_epad_id=11, min_duration=0)
             audio = torch.stack([torch.ones(24000), torch.zeros(24000)]).numpy()
             with patch('full_duplex.dataset.sphn.read', return_value=(audio, 24000)):
                 item = dataset[0]
             self.assertEqual(item['waveform'].sum().item(), 0)
             self.assertEqual(item['assistant_waveform'].sum().item(), 24000)
             self.assertIsNone(item['text'])
+
+    def test_duration_boundaries_and_limit_before_split(self):
+        with tempfile.TemporaryDirectory() as root:
+            manifest = Path(root) / 'input.jsonl'
+            rows = [{'audio_path': f'{i}.wav', 'duration': 999} for i in range(5)]
+            manifest.write_text('\n'.join(json.dumps(row) for row in rows))
+            with patch('full_duplex.dataset.sphn.durations', return_value=[4, 5, 45, 46]) as probe, \
+                 patch('full_duplex.dataset.sphn.read') as decode:
+                dataset = OnlineAudioDataset(manifest, Mock(), text_padding_id=10,
+                                             text_epad_id=11, min_duration=5,
+                                             max_duration=45, limit=4)
+            probe.assert_called_once_with([str(Path(root) / f'{i}.wav') for i in range(4)])
+            decode.assert_not_called()
+            self.assertEqual([row['audio_path'] for row in dataset.entries], ['1.wav', '2.wav'])
+            self.assertEqual([row['duration'] for row in dataset.entries], [5, 45])
+            self.assertEqual(dataset.rejected, {'duration': 2})
+            self.assertAlmostEqual(dataset.filtered_hours, 50 / 3600)
+
+    def test_all_rejected_and_unreadable_audio_fail_early(self):
+        with tempfile.TemporaryDirectory() as root:
+            manifest = Path(root) / 'input.jsonl'
+            manifest.write_text(json.dumps({'audio_path': 'sample.wav'}))
+            for duration, message in [(201, 'after duration filtering'),
+                                      (None, 'sample.wav'), (float('nan'), 'sample.wav')]:
+                with self.subTest(duration=duration), \
+                     patch('full_duplex.dataset.sphn.durations', return_value=[duration]):
+                    with self.assertRaisesRegex(ValueError, message):
+                        OnlineAudioDataset(manifest, Mock(), text_padding_id=10, text_epad_id=11)
+
+    def test_invalid_duration_limits(self):
+        for minimum, maximum in [(-1, 10), (10, 5), (0, 0), (0, float('nan'))]:
+            with self.subTest(minimum=minimum, maximum=maximum):
+                with self.assertRaisesRegex(ValueError, 'duration limits'):
+                    OnlineAudioDataset('unused.jsonl', Mock(), text_padding_id=10,
+                                       text_epad_id=11, min_duration=minimum, max_duration=maximum)
 
     def test_mixed_routing_and_partial_batch(self):
         class Inputs(dict):

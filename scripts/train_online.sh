@@ -31,6 +31,7 @@ mkdir -p "$train_output"
   --text-padding-weight 0.5 --learning-rate 2e-4 --temporal-learning-rate 2e-5 \
   --optimizer "${OPTIMIZER:-adamw}" \
   --steps "${TRAIN_STEPS:-100000}" --num-workers "${NUM_WORKERS:-2}" \
+  --min-duration "${MIN_DURATION:-5}" --max-duration "${MAX_DURATION:-200}" \
   --valid-ratio 0.05 --valid-every 500 --valid-batches 4 \
   --log-every 1 --save-every "${SAVE_EVERY:-1000}" --output "$train_output" \
   2>&1 | tee -a "$train_output/train.log"

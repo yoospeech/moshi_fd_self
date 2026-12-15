@@ -511,6 +511,7 @@ def run_training() -> None:
                 args.manifest, tokenizer, text_padding_id=config.text_padding_id,
                 text_epad_id=config.text_epad_id, limit=args.data_limit,
                 crop_seconds=args.crop_seconds,
+                min_duration=args.min_duration, max_duration=args.max_duration,
             )
         else:
             dataset = DailyTalkDataset(

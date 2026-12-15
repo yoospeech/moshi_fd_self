@@ -45,13 +45,11 @@ class OnlineExtractionBatches:
 
     def __iter__(self):
         import math
-        import time
         import torch
         from torchaudio.functional import resample
         from .dataset import collate_dailytalk
 
         for raw in self.loader:
-            started = time.perf_counter()
             if self.offload_device is not None:
                 self.model.to(self.offload_device)
             prepared = [None] * len(raw)
@@ -103,8 +101,6 @@ class OnlineExtractionBatches:
                     del output
                 else:
                     del encoder
-            print(f'online extraction device={self.model.device} samples={len(raw)} '
-                  f'seconds={time.perf_counter()-started:.3f}', flush=True)
             if self.offload_device is not None:
                 self.model.to('cpu')
                 torch.cuda.empty_cache()

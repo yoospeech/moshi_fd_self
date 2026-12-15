@@ -10,6 +10,7 @@ if [[ "$demo_model" == *LFM3* || "$demo_model" == *lfm3* ]]; then
   demo_model_args+=(--disable-lfm3-triton)
 fi
 export NO_TORCH_COMPILE=1
+export NO_CUDA_GRAPH="${NO_CUDA_GRAPH:-1}"
 export USE_HUB_KERNELS=NO
 export PYTORCH_ALLOC_CONF=expandable_segments:True
 

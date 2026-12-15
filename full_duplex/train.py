@@ -27,6 +27,7 @@ from .optim import build_optimizer
 from .distributed import TrainingObjective, setup, barrier
 
 from moshi.models import loaders as moshi_loaders
+from moshi.utils.compile import no_cuda_graph
 
 
 MODEL_REPOSITORIES = {
@@ -239,7 +240,9 @@ def online_streams(
         frame_size = mimi.frame_size
         chunk_samples = max(1, round(chunk_seconds * mimi.sample_rate / frame_size)) * frame_size
         chunks = []
-        with mimi.streaming(batch_size=combined_waveforms.shape[0]):
+        # Online training interleaves codec, ASR and DDP work on the device.
+        # Preserve codec streaming state without graph capture/private pools.
+        with no_cuda_graph(), mimi.streaming(batch_size=combined_waveforms.shape[0]):
             for offset in range(0, combined_waveforms.shape[-1], chunk_samples):
                 chunk = combined_waveforms[..., offset:offset+chunk_samples]
                 if chunk.shape[-1] < chunk_samples:

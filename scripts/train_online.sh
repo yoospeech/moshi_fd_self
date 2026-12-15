@@ -12,6 +12,7 @@ if [[ "$train_model" == *LFM3* || "$train_model" == *lfm3* ]]; then
 fi
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
 export NO_TORCH_COMPILE=1
+export NO_CUDA_GRAPH="${NO_CUDA_GRAPH:-1}"
 export USE_HUB_KERNELS=NO
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export PYTORCH_ALLOC_CONF=expandable_segments:True

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 from torch import nn
-from transformers import AutoConfig, AutoModel
+from transformers import AutoConfig, AutoModelForCausalLM
 
 
 _MOSHI_SOURCE = Path(__file__).resolve().parent.parent / "thirdparty" / "moshi" / "moshi"
@@ -125,13 +125,16 @@ class MoshiFullDuplexModel(LMModel):
             device=device,
             dtype=dtype,
         )
-        self.transformer = AutoModel.from_pretrained(
+        pretrained_lm = AutoModelForCausalLM.from_pretrained(
             config.temporal_model,
-            torch_dtype=dtype,
+            dtype=dtype,
             trust_remote_code=config.trust_remote_code,
-        ).to(device=device)
+        )
+        # Retain only the backbone in the trainable architecture. Load on CPU
+        # first so an untied pretrained LM head need not occupy extra GPU RAM.
+        self.transformer = pretrained_lm.base_model.to(device=device)
         self.out_norm = nn.Identity()
-        self._seed_text_embeddings_from_temporal()
+        self._seed_text_from_pretrained(pretrained_lm)
 
     def _get_initial_token(self) -> torch.Tensor:
         device = self.device
@@ -149,12 +152,34 @@ class MoshiFullDuplexModel(LMModel):
         )
         return torch.cat([text, audio], dim=1)
 
-    def _seed_text_embeddings_from_temporal(self) -> None:
-        """Copy pretrained text embeddings while retaining DSM special rows."""
-        source = self.transformer.get_input_embeddings().weight
-        count = min(source.shape[0], self.text_emb.weight.shape[0])
+    def _seed_text_from_pretrained(self, pretrained_lm: nn.Module) -> None:
+        """Seed both text projections, preserving new PAD/EPAD/INIT rows."""
+        source_embedding = pretrained_lm.get_input_embeddings().weight
+        source_head = pretrained_lm.get_output_embeddings()
+        if source_head is None:
+            raise ValueError('the pretrained causal LM must expose output embeddings')
+        if source_head.weight.shape[1] != self.text_linear.weight.shape[1]:
+            raise ValueError('pretrained output head hidden size does not match the text head')
+        # Some checkpoints pad their vocabulary beyond the tokenizer length.
+        # Do not overwrite our special rows even if source weights have them.
+        lexical_limit = min(self.full_duplex_config.text_padding_id,
+                            self.full_duplex_config.text_epad_id)
+        embedding_rows = min(source_embedding.shape[0], self.text_emb.weight.shape[0], lexical_limit)
+        head_rows = min(source_head.weight.shape[0], self.text_linear.weight.shape[0], lexical_limit)
+        source_bias = getattr(source_head, 'bias', None)
+        if source_bias is not None and self.text_linear.bias is None:
+            self.text_linear.bias = nn.Parameter(self.text_linear.weight.new_zeros(self.text_linear.out_features))
         with torch.no_grad():
-            self.text_emb.weight[:count].copy_(source[:count].to(self.text_emb.weight))
+            self.text_emb.weight[:embedding_rows].copy_(
+                source_embedding[:embedding_rows].to(self.text_emb.weight),
+            )
+            self.text_linear.weight[:head_rows].copy_(
+                source_head.weight[:head_rows].to(self.text_linear.weight),
+            )
+            if self.text_linear.bias is not None:
+                self.text_linear.bias[:head_rows].zero_()
+                if source_bias is not None:
+                    self.text_linear.bias[:head_rows].copy_(source_bias[:head_rows].to(self.text_linear.bias))
 
     def forward_text(
         self,

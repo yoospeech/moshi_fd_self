@@ -8,7 +8,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 import torch
-from transformers import LlamaConfig, LlamaModel
+from transformers import LlamaConfig, LlamaForCausalLM
 
 from full_duplex.dataset import DailyTalkDataset, TextAlignmentCollision
 from full_duplex.model import (
@@ -124,7 +124,7 @@ class ModelTests(unittest.TestCase):
     def test_inference_training_parity_and_gradients(self):
         torch.manual_seed(7)
         with tempfile.TemporaryDirectory() as directory:
-            LlamaModel(LlamaConfig(
+            LlamaForCausalLM(LlamaConfig(
                 vocab_size=32, hidden_size=16, intermediate_size=32,
                 num_hidden_layers=1, num_attention_heads=2,
                 num_key_value_heads=2,

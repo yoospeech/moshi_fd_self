@@ -6,3 +6,6 @@ safetensors>=0.8,<1
 sphn>=0.2,<0.3
 tensorboard>=2.14
 numpy>=1.26,<2.3
+soundfile>=0.12,<1
+einops>=0.7,<0.9
+sentencepiece>=0.2,<0.3

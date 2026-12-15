@@ -12,7 +12,7 @@ import torch
 import torch.distributed as dist
 from huggingface_hub import snapshot_download
 from torch.nn.parallel import DistributedDataParallel
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader, Subset, random_split
 from torch.utils.data.distributed import DistributedSampler
 from transformers import AutoTokenizer
 
@@ -21,7 +21,9 @@ from .model import (
     MoshiFullDuplexModel,
     masked_multistream_loss,
 )
-from .dataset import DailyTalkDataset, OnlineAudioDataset, collate_dailytalk, collate_raw_audio
+from .dataset import (
+    DailyTalkDataset, OnlineAudioDataset, OtoSpeechDataset, collate_dailytalk, collate_raw_audio,
+)
 from .alignment import COHERE_REPOSITORY, load_cohere, OnlineExtractionBatches
 from .optim import build_optimizer
 from .distributed import TrainingObjective, setup, barrier
@@ -75,6 +77,8 @@ def resolve_model_source(model: str, download_root: str) -> tuple[Path, str | No
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest")
+    parser.add_argument("--otospeech", action="store_true",
+                        help="read local otoSpeech tar shards from --manifest with online ASR")
     parser.add_argument('--online-extraction', action='store_true')
     parser.add_argument('--extraction-batch-size', type=int, default=8)
     parser.add_argument('--alignment-model', default=COHERE_REPOSITORY)
@@ -355,6 +359,8 @@ def main() -> None:
 
 def run_training() -> None:
     args = parse_args()
+    if args.otospeech:
+        args.online_extraction = True
     if not 0.0 <= args.text_only_fraction <= 1.0:
         raise ValueError("text-only-fraction must be between 0 and 1")
     if args.text_only_fraction > 0 and args.batch_size < 2:
@@ -510,7 +516,8 @@ def run_training() -> None:
         if args.manifest is None:
             raise SystemExit("--manifest is required unless --smoke-test is used")
         if args.online_extraction:
-            dataset = OnlineAudioDataset(
+            dataset_cls = OtoSpeechDataset if args.otospeech else OnlineAudioDataset
+            dataset = dataset_cls(
                 args.manifest, tokenizer, text_padding_id=config.text_padding_id,
                 text_epad_id=config.text_epad_id, limit=args.data_limit,
                 crop_seconds=args.crop_seconds,
@@ -536,16 +543,28 @@ def run_training() -> None:
         )
         if not 0.0 < args.valid_ratio < 1.0:
             raise SystemExit("--valid-ratio must be between 0 and 1")
-        valid_size = max(1, round(len(dataset) * args.valid_ratio))
-        train_size = len(dataset) - valid_size
+        units = dataset
+        if args.otospeech:
+            units = list(dict.fromkeys(row["session_id"] for row in dataset.entries))
+        valid_size = max(1, round(len(units) * args.valid_ratio))
+        train_size = len(units) - valid_size
         if train_size < 1:
-            raise SystemExit("validation split leaves no training samples")
+            raise SystemExit("validation requires at least two sessions for otoSpeech or two samples otherwise")
         split_generator = torch.Generator().manual_seed(args.seed)
         train_dataset, valid_dataset = random_split(
-            dataset,
+            units,
             [train_size, valid_size],
             generator=split_generator,
         )
+        if args.otospeech:
+            valid_sessions = set(valid_dataset)
+            train_indices, valid_indices = [], []
+            for index, row in enumerate(dataset.entries):
+                indices = valid_indices if row["session_id"] in valid_sessions else train_indices
+                indices.append(index)
+            train_dataset = Subset(dataset, train_indices)
+            valid_dataset = Subset(dataset, valid_indices)
+            train_size, valid_size = len(train_dataset), len(valid_dataset)
         output_dir = Path(args.output)
         if primary:
             output_dir.mkdir(parents=True, exist_ok=True)

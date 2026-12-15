@@ -129,3 +129,45 @@ online shifting.
 `scripts/transcribe_user_hyp.py` is a separate legacy user-channel utility.
 It expects `path` and produces `user_hyp`/user sidecars; it is not part of the
 current assistant-target online training path.
+
+## otoSpeech full-duplex 280h
+
+Install the project as described in the README, including requirements.txt.
+Accept the [dataset access conditions](https://huggingface.co/datasets/otoearth/otoSpeech-full-duplex-280h)
+with the account used on the training server. Run from the repository root.
+
+```bash
+hf auth login
+python -m scripts.check_otospeech
+```
+
+The check downloads only `data/train/shard-000150.tar` (about 127 MB) into
+the Hugging Face cache. To use an existing shard offline, pass the tar path
+as the first argument. It reports session and clip counts, decodes every
+retained clip with two workers, checks sample counts and finite values, and
+prints per-channel RMS. It loads no models. Use `--num-workers 0` to debug
+without shared memory.
+
+For training, point at a local directory of uncompressed tar shards containing
+at least two usable sessions. A single tar path also works when it contains
+enough sessions. Example for one training step with online transcription:
+
+```bash
+python train_full_duplex.py --otospeech --manifest /datasets/otospeech/data/train \
+  --min-duration 5 --max-duration 45 --batch-size 1 --extraction-batch-size 1 \
+  --text-only-fraction 0 --steps 1 --output runs/otospeech_check
+```
+
+Each FLAC is paired with its same-stem JSON inside the tar. The loader reads
+48 kHz stereo headers to index the audio, excludes redacted intervals from
+both channels, and divides each remaining span into consecutive clips.
+A tail shorter than the minimum is discarded. Cuts can fall within words.
+Set the maximum explicitly as the training CLI defaults to 200 seconds.
+`--data-limit` counts source sessions before filtering. The validation ratio
+applies to unique session IDs, so clip counts can differ from that ratio.
+
+The assistant role defaults to channel 0 and the user to channel 1. These
+roles are assigned for training. Use `assistant_channel=1` in Python to swap.
+The loader resamples both channels to 24 kHz. Use `collate_raw_audio` with
+`OnlineExtractionBatches` to generate the missing word timestamps and call
+`collate_dailytalk`. The CLI enables this automatically with `--otospeech`.

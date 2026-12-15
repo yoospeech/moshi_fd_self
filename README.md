@@ -112,6 +112,54 @@ accepted. If `--mimi-checkpoint` is omitted, Mimi is resolved from Kyutai.
 
 ## Data
 
+Online extraction accepts JSONL rows containing only `audio_path`, for example
+`train_data/dailytalk.audio_paths.jsonl`. Enable `--online-extraction` and set
+`--extraction-batch-size 8` (a multiple of the per-rank training batch size).
+Each DDP rank loads frozen Cohere Transcribe 2 and Mimi on its own GPU. WAV
+loading happens in workers; Cohere runs in the parent process. Every extraction
+batch is split into training batches, and transcripts are regenerated each
+epoch without a transcript disk cache. Assistant channel defaults to 0 and user
+channel to 1; rows may override `assistant_channel` and `user_channel`.
+Optional `assistant_text` selects forced alignment; otherwise Cohere generates
+text and word timestamps. Optional `language` overrides `--alignment-language`.
+Existing sidecars are not read in online mode. Model downloads use the Hugging
+Face cache and do not require a Cohere submodule.
+Use `--alignment-cpu-offload` on small GPUs to move Cohere to CPU after each
+extraction batch and back to the rank's GPU for the next extraction. This
+preserves online extraction but adds CPU/GPU transfer time.
+
+Optional 8-bit AdamW: install `pip install -r requirements-8bit.txt` and pass
+`--optimizer adamw8bit`. The default is `--optimizer adamw`. The 8-bit option
+uses [bitsandbytes AdamW8bit](https://huggingface.co/docs/bitsandbytes/reference/optim/adamw)
+on each CUDA rank, retaining separate Temporal/new-module learning rates.
+Model weights stay at their existing precision; only optimizer states use
+8-bit storage for large tensors. Small tensors retain FP32 states. For the
+resident DDP launcher, use `OPTIMIZER=adamw8bit bash scripts/train_online.sh`.
+The launcher keeps Cohere and Mimi on each rank's GPU and streams Mimi encoding
+in bounded chunks. `EXTRACTION_BATCH_SIZE`, `TRAIN_BATCH_SIZE`, `GRAD_ACCUM`,
+and `TRAIN_STEPS` independently control extraction, training, accumulation,
+and microstep count. Optimizer updates occur every `GRAD_ACCUM` microsteps.
+
+Verified resident-mode smoke: two RTX 3070 8GB GPUs, extraction batch 2 per
+rank, training batch 1, accumulation 4, streaming Mimi chunks of about one
+second, and `--optimizer adamw8bit`. Four full-recording microsteps completed
+one optimizer update, validation, and checkpoint saving without CPU offload.
+Validation total loss was 14.4495; this checks execution, not response quality.
+
+`bash scripts/demo_online.sh` runs a two-GPU, four-step real-audio smoke train
+and writes sample text and stereo audio with `infer_full_duplex.py`. Override
+`DEMO_PYTHON` and `DEMO_MODEL` for your environment. It uses a small Depth
+Transformer and six-second clips to check the pipeline, not response quality.
+The inference demo follows the Mimi encode/generate/decode flow from
+[Moshi's API examples](https://github.com/kyutai-labs/moshi/tree/main/moshi).
+
+Online mode measures durations lazily and does not apply the legacy sidecar
+word/duration/coverage filters. `--data-limit` and `--crop-seconds` are smoke
+controls; omit both for full recordings. Do not crop recordings that provide
+full-length `assistant_text`. At 12.5 Hz, overlapping BPE pieces are shifted
+to the next free text frame in online mode; their precise word start can move
+later. Offline sidecar mode retains strict collision rejection.
+
 Use the original manifest:
 
 ```text

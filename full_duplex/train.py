@@ -23,6 +23,7 @@ from .model import (
 )
 from .dataset import DailyTalkDataset, OnlineAudioDataset, collate_dailytalk, collate_raw_audio
 from .alignment import COHERE_REPOSITORY, load_cohere, OnlineExtractionBatches
+from .optim import build_optimizer
 from .distributed import TrainingObjective, setup, barrier
 
 from moshi.models import loaders as moshi_loaders
@@ -112,6 +113,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--steps", type=int, default=1000)
     parser.add_argument("--learning-rate", type=float, default=2e-4)
+    parser.add_argument('--optimizer', choices=('adamw', 'adamw8bit'), default='adamw')
     parser.add_argument("--temporal-learning-rate", type=float, default=2e-5)
     parser.add_argument("--num-codebooks", type=int, default=4)
     parser.add_argument("--audio-card", type=int, default=2048)
@@ -158,7 +160,8 @@ def parse_args() -> argparse.Namespace:
 def save_checkpoint(model: MoshiFullDuplexModel, optimizer: torch.optim.Optimizer, step: int, output: Path) -> None:
     output.mkdir(parents=True, exist_ok=True)
     torch.save(
-        {"model": model.state_dict(), "optimizer": optimizer.state_dict(), "step": step},
+        {"model": model.state_dict(), "optimizer": optimizer.state_dict(), "step": step,
+         "optimizer_type": f'{type(optimizer).__module__}.{type(optimizer).__name__}'},
         output / f"checkpoint_{step:08d}.pt",
     )
     (output / "config.json").write_text(json.dumps(model.checkpoint_metadata(), indent=2), encoding="utf-8")
@@ -473,15 +476,15 @@ def run_training() -> None:
     temporal_parameters = list(model.transformer.parameters())
     temporal_ids = {id(parameter) for parameter in temporal_parameters}
     new_parameters = [parameter for parameter in model.parameters() if id(parameter) not in temporal_ids]
-    optimizer = torch.optim.AdamW(
+    optimizer = build_optimizer(
         [
             {"params": temporal_parameters, "lr": args.temporal_learning_rate},
             {"params": new_parameters, "lr": args.learning_rate},
         ],
-        betas=(0.9, 0.95),
-        weight_decay=0.1,
-        foreach=False,
+        name=args.optimizer,
+        device=device,
     )
+    print(f'rank={rank} optimizer={args.optimizer}', flush=True)
 
     if args.smoke_test:
         # Valid DSM controls plus random Mimi codes. This checks the complete

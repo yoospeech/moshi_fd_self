@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Batch timestamp user audio with Cohere Transcribe 2.
+"""Batch timestamp user audio with Cohere Transcribe 2 Nano.
 
 Rows containing transcript text use forced alignment; other rows use ASR
 inference with word timestamps.

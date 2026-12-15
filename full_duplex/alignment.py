@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any
 
 
-COHERE_REPOSITORY = "CohereLabs/cohere-transcribe-2.0"
+COHERE_REPOSITORY = "CohereLabs/cohere-transcribe-2.0-nano"
 
 
 def load_cohere(

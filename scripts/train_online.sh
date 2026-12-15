@@ -19,7 +19,7 @@ mkdir -p "$train_output"
 "$train_python" -u -m torch.distributed.run --standalone \
   --nproc_per_node="${NUM_GPUS:-2}" train_full_duplex.py \
   --manifest "$train_manifest" --model "$train_model" "${train_model_args[@]}" \
-  --online-extraction --alignment-model CohereLabs/cohere-transcribe-2.0 \
+  --online-extraction --alignment-model "${ALIGNMENT_MODEL:-CohereLabs/cohere-transcribe-2.0}" \
   --alignment-language "${ALIGNMENT_LANGUAGE:-en}" \
   --extraction-batch-size "${EXTRACTION_BATCH_SIZE:-2}" \
   --batch-size "${TRAIN_BATCH_SIZE:-1}" --grad-accum "${GRAD_ACCUM:-4}" \

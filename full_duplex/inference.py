@@ -24,6 +24,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", help="defaults to config.json beside checkpoint")
     parser.add_argument("--audio", required=True, help="stereo or mono user-audio input")
     parser.add_argument("--user-channel", type=int, default=1)
+    parser.add_argument('--max-seconds', type=float, help='limit input length for a short demo')
     parser.add_argument("--model", help="override temporal_model in config")
     parser.add_argument(
         "--trust-remote-code",
@@ -379,6 +380,10 @@ def main() -> None:
     mimi.eval()
 
     waveform = load_user_waveform(Path(args.audio), args.user_channel, mimi.sample_rate)
+    if args.max_seconds is not None:
+        if args.max_seconds <= 0:
+            raise ValueError('--max-seconds must be positive')
+        waveform = waveform[:round(args.max_seconds * mimi.sample_rate)]
     tail_samples = max(0, round(args.tail_seconds * mimi.sample_rate))
     if tail_samples:
         waveform = torch.cat([waveform, torch.zeros(tail_samples)])

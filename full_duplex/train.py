@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib
 import json
 from pathlib import Path
 
@@ -20,7 +21,8 @@ from .model import (
     MoshiFullDuplexModel,
     masked_multistream_loss,
 )
-from .dataset import DailyTalkDataset, collate_dailytalk
+from .dataset import DailyTalkDataset, OnlineAudioDataset, collate_dailytalk, collate_raw_audio
+from .alignment import COHERE_REPOSITORY, load_cohere, OnlineExtractionBatches
 from .distributed import TrainingObjective, setup, barrier
 
 from moshi.models import loaders as moshi_loaders
@@ -71,6 +73,21 @@ def resolve_model_source(model: str, download_root: str) -> tuple[Path, str | No
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest")
+    parser.add_argument('--online-extraction', action='store_true')
+    parser.add_argument('--extraction-batch-size', type=int, default=8)
+    parser.add_argument('--alignment-model', default=COHERE_REPOSITORY)
+    parser.add_argument('--alignment-language', default=None)
+    parser.add_argument('--alignment-cpu-offload', action='store_true',
+                        help='move Cohere to CPU between extraction batches to save GPU memory')
+    parser.add_argument('--data-limit', type=int)
+    parser.add_argument('--crop-seconds', type=float, help='truncate audio for smoke runs only; omit for full training')
+    parser.add_argument('--num-workers', type=int, default=2)
+    parser.add_argument('--gradient-checkpointing', action='store_true',
+                        help='recompute temporal activations during backward to reduce memory')
+    parser.add_argument('--mimi-chunk-seconds', type=float, default=0,
+                        help='stream Mimi encoding in bounded chunks; 0 encodes whole recordings')
+    parser.add_argument('--disable-lfm3-triton', action='store_true',
+                        help='use the LFM3 PyTorch convolution fallback')
     parser.add_argument("--model", default="models/SmolLM2-135M")
     parser.add_argument(
         "--model-download-root",
@@ -213,7 +230,21 @@ def online_streams(
     assistant_waveforms = batch["assistant_waveforms"].to(  # type: ignore[union-attr]
         mimi_device, non_blocking=True
     )
-    combined_codes = mimi.encode(torch.cat([waveforms, assistant_waveforms], dim=0)).to(device)
+    combined_waveforms = torch.cat([waveforms, assistant_waveforms], dim=0)
+    chunk_seconds = getattr(mimi, 'online_chunk_seconds', 0)
+    if chunk_seconds > 0:
+        frame_size = mimi.frame_size
+        chunk_samples = max(1, round(chunk_seconds * mimi.sample_rate / frame_size)) * frame_size
+        chunks = []
+        with mimi.streaming(batch_size=combined_waveforms.shape[0]):
+            for offset in range(0, combined_waveforms.shape[-1], chunk_samples):
+                chunk = combined_waveforms[..., offset:offset+chunk_samples]
+                if chunk.shape[-1] < chunk_samples:
+                    chunk = torch.nn.functional.pad(chunk, (0, chunk_samples-chunk.shape[-1]))
+                chunks.append(mimi.encode(chunk))
+        combined_codes = torch.cat(chunks, dim=-1)[..., :max(audio_frame_lengths)].to(device)
+    else:
+        combined_codes = mimi.encode(combined_waveforms).to(device)
     audio_codes, assistant_codes = combined_codes.chunk(2, dim=0)
     if audio_codes.shape[1] != config.num_codebooks:
         raise RuntimeError(
@@ -309,11 +340,11 @@ def evaluate(
 
 
 def main() -> None:
-    try:
-        run_training()
-    finally:
-        if dist.is_initialized():
-            dist.destroy_process_group()
+    # Let torchrun terminate peer ranks on failure. Destroying NCCL while a
+    # peer is waiting in a collective can hide the original exception.
+    run_training()
+    if dist.is_initialized():
+        dist.destroy_process_group()
 
 
 def run_training() -> None:
@@ -326,6 +357,9 @@ def run_training() -> None:
         if getattr(args, name) < 1:
             raise ValueError(f"{name} must be positive")
     rank, world_size, device = setup()
+    if args.online_extraction and (args.extraction_batch_size < args.batch_size or
+                                  args.extraction_batch_size % args.batch_size):
+        raise ValueError('extraction-batch-size must be a positive multiple of batch-size')
     primary = rank == 0
     if world_size > 1 and args.mimi_device is not None:
         raise ValueError("DDP assigns Mimi to each rank's local device; omit --mimi-device")
@@ -376,6 +410,16 @@ def run_training() -> None:
         text_padding_weight=args.text_padding_weight,
     )
     model = MoshiFullDuplexModel(config, dtype=dtype, device=device)
+    if args.gradient_checkpointing:
+        model.transformer.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={'use_reentrant': False},
+        )
+    if args.disable_lfm3_triton:
+        temporal_module = importlib.import_module(model.transformer.__class__.__module__)
+        if not hasattr(temporal_module, 'can_use_lfm3_conv'):
+            raise ValueError('--disable-lfm3-triton requires an LFM3 temporal model')
+        temporal_module.can_use_lfm3_conv = lambda _hidden, _weight: False
+        print('LFM3 Triton convolution disabled; using PyTorch fallback', flush=True)
     model.train()
 
     mimi = None
@@ -390,6 +434,7 @@ def run_training() -> None:
             num_codebooks=config.num_codebooks,
         )
         mimi.eval()
+        mimi.online_chunk_seconds = args.mimi_chunk_seconds
         for parameter in mimi.parameters():
             parameter.requires_grad_(False)
 
@@ -420,6 +465,7 @@ def run_training() -> None:
         objective = DistributedDataParallel(
             objective, device_ids=[device.index] if device.type == "cuda" else None,
             find_unused_parameters=True,
+            gradient_as_bucket_view=True,
         )
     torch.manual_seed(args.seed + rank)
     train_sampler = None
@@ -434,6 +480,7 @@ def run_training() -> None:
         ],
         betas=(0.9, 0.95),
         weight_decay=0.1,
+        foreach=False,
     )
 
     if args.smoke_test:
@@ -456,19 +503,26 @@ def run_training() -> None:
     else:
         if args.manifest is None:
             raise SystemExit("--manifest is required unless --smoke-test is used")
-        dataset = DailyTalkDataset(
-            args.manifest,
-            tokenizer,
-            sample_rate=24000,
-            frame_rate=config.frame_rate,
-            text_padding_id=config.text_padding_id,
-            text_epad_id=config.text_epad_id,
-            min_duration=args.min_duration,
-            max_duration=args.max_duration,
-            min_words=args.min_words,
-            min_words_per_second=args.min_words_per_second,
-            max_words_per_second=args.max_words_per_second,
-        )
+        if args.online_extraction:
+            dataset = OnlineAudioDataset(
+                args.manifest, tokenizer, text_padding_id=config.text_padding_id,
+                text_epad_id=config.text_epad_id, limit=args.data_limit,
+                crop_seconds=args.crop_seconds,
+            )
+        else:
+            dataset = DailyTalkDataset(
+                args.manifest,
+                tokenizer,
+                sample_rate=24000,
+                frame_rate=config.frame_rate,
+                text_padding_id=config.text_padding_id,
+                text_epad_id=config.text_epad_id,
+                min_duration=args.min_duration,
+                max_duration=args.max_duration,
+                min_words=args.min_words,
+                min_words_per_second=args.min_words_per_second,
+                max_words_per_second=args.max_words_per_second,
+            )
         print(
             f"dataset filter: original={dataset.original_size} kept={len(dataset)} "
             f"hours={dataset.filtered_hours:.2f} rejected={dataset.rejected}"
@@ -509,21 +563,31 @@ def run_training() -> None:
             )
         loader = DataLoader(
             train_dataset,
-            batch_size=args.batch_size,
+            batch_size=args.extraction_batch_size if args.online_extraction else args.batch_size,
             shuffle=train_sampler is None,
             sampler=train_sampler,
-            num_workers=2,
+            num_workers=args.num_workers,
             pin_memory=device.type == "cuda",
-            collate_fn=collate_dailytalk,
+            collate_fn=collate_raw_audio if args.online_extraction else collate_dailytalk,
         )
         valid_loader = DataLoader(
             valid_dataset,
-            batch_size=args.batch_size,
+            batch_size=args.extraction_batch_size if args.online_extraction else args.batch_size,
             shuffle=False,
-            num_workers=2,
+            num_workers=args.num_workers,
             pin_memory=device.type == "cuda",
-            collate_fn=collate_dailytalk,
+            collate_fn=collate_raw_audio if args.online_extraction else collate_dailytalk,
         )
+        if args.online_extraction:
+            processor, cohere = load_cohere(args.alignment_model,
+                                           device='cpu' if args.alignment_cpu_offload else str(device),
+                                           dtype=dtype)
+            loader = OnlineExtractionBatches(loader, dataset, processor, cohere,
+                                             args.batch_size, args.alignment_language,
+                                             offload_device=device if args.alignment_cpu_offload else None)
+            valid_loader = OnlineExtractionBatches(valid_loader, dataset, processor, cohere,
+                                                   args.batch_size, args.alignment_language,
+                                                   offload_device=device if args.alignment_cpu_offload else None)
         print(f"dataset split: train={train_size} valid={valid_size} seed={args.seed}")
         batches = loader
         target_steps = args.steps

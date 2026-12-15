@@ -134,7 +134,7 @@ class DailyTalkDataset(Dataset[dict[str, Any]]):
         return self.tokenizer.encode(" " + word, add_special_tokens=False)
 
     def _aligned_text_stream(
-        self, alignments: list[Any], frame_length: int
+        self, alignments: list[Any], frame_length: int, *, shift_collisions: bool = False
     ) -> torch.Tensor:
         """Build the assistant response timeline on the audio clock."""
         def render() -> torch.Tensor:
@@ -158,6 +158,9 @@ class DailyTalkDataset(Dataset[dict[str, Any]]):
                 # Moshi's t_i=1 special case: EPAD occupies the first frame and
                 # the lexical pieces move one frame to the right.
                 word_start = 1 if desired_start == 0 else desired_start
+                if shift_collisions:
+                    while any(lexical[word_start : word_start + len(pieces)]):
+                        word_start += 1
                 ensure(word_start + len(pieces) - 1)
                 if any(lexical[word_start : word_start + len(pieces)]):
                     raise TextAlignmentCollision(
@@ -207,6 +210,59 @@ class DailyTalkDataset(Dataset[dict[str, Any]]):
             "audio_frame_length": frame_length,
             "assistant_text_frame_length": assistant_text_tokens.numel(),
         }
+
+
+class OnlineAudioDataset(DailyTalkDataset):
+    """Load stereo audio only; extraction runs in the parent training process."""
+
+    def __init__(self, manifest, tokenizer, *, text_padding_id, text_epad_id,
+                 limit=None, crop_seconds=None):
+        if limit is not None and limit < 1:
+            raise ValueError('data-limit must be positive')
+        if crop_seconds is not None and crop_seconds <= 0:
+            raise ValueError('crop-seconds must be positive')
+        self.manifest = Path(manifest).resolve()
+        self.root = self.manifest.parent
+        self.tokenizer = tokenizer
+        self.text_padding_id = text_padding_id
+        self.text_epad_id = text_epad_id
+        self.sample_rate, self.frame_rate = 24000, 12.5
+        self.user_channel, self.assistant_channel = 1, 0
+        self.crop_seconds = crop_seconds
+        with self.manifest.open(encoding='utf-8') as handle:
+            rows = [json.loads(line) for line in handle if line.strip()]
+        self.original_size = len(rows)
+        self.entries = rows[:limit] if limit else rows
+        self.filtered_hours = 0.0  # Durations are measured lazily, not pre-scanned.
+        self.rejected = {}
+        if not self.entries:
+            raise ValueError('empty online manifest')
+
+    def __getitem__(self, index):
+        entry = self.entries[index]
+        if self.crop_seconds and entry.get('assistant_text'):
+            raise ValueError('crop-seconds cannot be used with full-length assistant_text')
+        path = Path(entry.get('audio_path', entry.get('path', '')))
+        if not path.is_absolute():
+            path = self.root / path
+        wav, _ = sphn.read(path, sample_rate=self.sample_rate)
+        if wav.ndim != 2 or wav.shape[0] < 2:
+            raise ValueError(f'{path}: stereo audio is required')
+        if self.crop_seconds:
+            wav = wav[:, :round(self.crop_seconds * self.sample_rate)]
+        user = int(entry.get('user_channel', 1))
+        assistant = int(entry.get('assistant_channel', 0))
+        if user == assistant or min(user, assistant) < 0 or max(user, assistant) >= wav.shape[0]:
+            raise ValueError(f'{path}: invalid channel mapping')
+        return {
+            'id': str(path), 'waveform': torch.from_numpy(wav[user]).float().clamp(-1, 1),
+            'assistant_waveform': torch.from_numpy(wav[assistant]).float().clamp(-1, 1),
+            'text': entry.get('assistant_text'), 'language': entry.get('language'),
+        }
+
+
+def collate_raw_audio(batch):
+    return batch
 
 
 def collate_dailytalk(batch: list[dict[str, Any]]) -> dict[str, Any]:

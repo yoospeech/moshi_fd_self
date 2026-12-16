@@ -360,8 +360,9 @@ def main() -> None:
 
 def run_training() -> None:
     args = parse_args()
+    from .behavior_sd import BehaviorSDDataset
     from .otospeech import OtoSpeechDataset
-    dataset_registry = {"otospeech": OtoSpeechDataset}
+    dataset_registry = {"otospeech": OtoSpeechDataset, "behavior-sd": BehaviorSDDataset}
     if args.otospeech_root:
         if args.dataset:
             raise SystemExit("use either --dataset or --otospeech-root")
@@ -370,7 +371,8 @@ def run_training() -> None:
     for spec in args.dataset:
         kind, _, path = spec.partition("=")
         if kind not in dataset_registry or not path:
-            raise SystemExit(f"invalid --dataset {spec!r}; expected otospeech=PATH")
+            supported = ", ".join(dataset_registry)
+            raise SystemExit(f"invalid --dataset {spec!r}; expected TYPE=PATH with TYPE in {supported}")
         source = (kind, Path(path).resolve())
         if source in sources:
             raise SystemExit(f"duplicate --dataset {spec!r}")

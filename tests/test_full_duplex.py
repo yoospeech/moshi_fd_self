@@ -173,6 +173,45 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(len(generated_text), 3)
             self.assertEqual(generated_audio.shape, (1, 4, 3))
             self.assertTrue((generated_audio >= 0).all())
+            cached_text, cached_audio = generate_assistant(
+                model, audio[:, :, :3], cfg,
+                text_temperature=0, text_top_k=0,
+                audio_temperature=0, audio_top_k=0, greedy=True,
+                use_cache=True,
+            )
+            self.assertEqual(cached_text, generated_text)
+            torch.testing.assert_close(cached_audio, generated_audio)
+            from full_duplex.streaming import StreamingGenerator
+            streaming = StreamingGenerator(model)
+            emitted = [streaming.step(audio[:, :, t:t + 1]) for t in range(3)]
+            emitted = [item for item in emitted if item is not None]
+            self.assertEqual([item[0] for item in emitted], generated_text[:2])
+            torch.testing.assert_close(torch.cat([item[1] for item in emitted], -1), generated_audio[:, :, :2])
+            penalties = dict(text_repetition_penalty=1.3, text_repetition_window=2,
+                             audio_repetition_penalty=1.4, audio_repetition_window=2)
+            penalized_text, penalized_audio = generate_assistant(
+                model, audio, cfg, text_temperature=0, text_top_k=0,
+                audio_temperature=0, audio_top_k=0, greedy=True,
+                use_cache=True, **penalties,
+            )
+            penalized_stream = StreamingGenerator(model, **penalties)
+            emitted = [penalized_stream.step(audio[:, :, t:t + 1]) for t in range(audio.shape[-1])]
+            emitted = [item for item in emitted if item is not None]
+            self.assertEqual([item[0] for item in emitted], penalized_text[:-1])
+            torch.testing.assert_close(torch.cat([item[1] for item in emitted], -1), penalized_audio[:, :, :-1])
+            # Check numerical equivalence, not just argmax equality.
+            probe = model._get_initial_token().expand(1, -1, 5).clone()
+            probe[:, 0] = torch.randint(0, cfg.text_card, (1, 5))
+            probe[:, 1:] = torch.randint(0, cfg.audio_card, (1, 8, 5))
+            cache = {}
+            with torch.inference_mode():
+                full_hidden, full_logits = model.forward_text(probe)
+                for index in range(5):
+                    hidden, logits = model.forward_text(
+                        probe[:, :, index:index + 1], cache_state=cache,
+                    )
+                    torch.testing.assert_close(hidden, full_hidden[:, index:index + 1], atol=1e-5, rtol=1e-5)
+                    torch.testing.assert_close(logits, full_logits[:, :, index:index + 1], atol=1e-5, rtol=1e-5)
             # Replay generated raw streams through training: every greedy
             # prediction must match, including delay startup and flush frames.
             replay = torch.full((1, 9, 4), -1, dtype=torch.long)

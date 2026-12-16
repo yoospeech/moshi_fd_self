@@ -186,6 +186,8 @@ class MoshiFullDuplexModel(LMModel):
         sequence: torch.Tensor,
         sum_condition: torch.Tensor | None = None,
         cross_attention_src: torch.Tensor | None = None,
+        *,
+        cache_state: dict | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if cross_attention_src is not None:
             raise ValueError("Hugging Face temporal mode does not use Moshi cross-attention conditions")
@@ -204,12 +206,20 @@ class MoshiFullDuplexModel(LMModel):
         hidden = text_hidden + audio_hidden
         audio_mask = (sequence[:, self.audio_offset:] != self.zero_token_id).any(dim=1)
         attention_mask = audio_mask | (sequence[:, 0] != self.zero_token_id)
+        if cache_state is not None:
+            previous_mask = cache_state.get("attention_mask")
+            if previous_mask is not None:
+                attention_mask = torch.cat([previous_mask, attention_mask], dim=-1)
         output = self.transformer(
             inputs_embeds=hidden,
             attention_mask=attention_mask,
-            use_cache=False,
+            use_cache=cache_state is not None,
+            past_key_values=cache_state.get("past_key_values") if cache_state is not None else None,
             return_dict=True,
         )
+        if cache_state is not None:
+            cache_state["past_key_values"] = output.past_key_values
+            cache_state["attention_mask"] = attention_mask
         temporal_hidden = output.last_hidden_state
         text_logits = self.text_linear(temporal_hidden)
         return temporal_hidden, text_logits.unsqueeze(1)

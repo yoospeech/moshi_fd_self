@@ -14,12 +14,14 @@ import torch
 from transformers import AutoTokenizer
 
 from .model import FullDuplexConfig, MoshiFullDuplexModel
+from .sampling import add_repetition_args, repetition_kwargs, make_repetition_histories
 from moshi.models import loaders as moshi_loaders
 from moshi.models.lm_utils import _undelay_sequence
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
+    add_repetition_args(parser)
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--config", help="defaults to config.json beside checkpoint")
     parser.add_argument("--audio", required=True, help="stereo or mono user-audio input")
@@ -45,6 +47,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--audio-temperature", type=float, default=0.8)
     parser.add_argument("--audio-top-k", type=int, default=250)
     parser.add_argument("--greedy", action="store_true")
+    parser.add_argument("--kv-cache", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
         "--disable-lfm3-triton",
         action="store_true",
@@ -193,6 +196,11 @@ def generate_assistant(
     audio_top_k: int,
     greedy: bool,
     text_eos_id: int | None = None,
+    use_cache: bool = False,
+    text_repetition_penalty: float = 1.0,
+    text_repetition_window: int = 64,
+    audio_repetition_penalty: float = 1.0,
+    audio_repetition_window: int = 16,
 ) -> tuple[list[int], torch.Tensor]:
     """Generate directly on Moshi's delayed V_s interleaving timeline."""
     if user_audio_codes.shape[:2] != (1, config.num_codebooks):
@@ -208,20 +216,32 @@ def generate_assistant(
     generated_text: list[int] = []
     delayed_assistant: list[torch.Tensor] = []
     text_finished = False
+    cache_state = {} if use_cache else None
+    text_history, audio_histories = make_repetition_histories(
+        model, config, text_eos_id,
+        text_repetition_penalty=text_repetition_penalty,
+        text_repetition_window=text_repetition_window,
+        audio_repetition_penalty=audio_repetition_penalty,
+        audio_repetition_window=audio_repetition_window,
+    )
 
     for step in range(delayed_steps):
-        temporal, text_logits = model.forward_text(pattern)
+        if use_cache:
+            temporal, text_logits = model.forward_text(pattern[:, :, -1:], cache_state=cache_state)
+        else:
+            temporal, text_logits = model.forward_text(pattern)
         if text_finished or step >= frames:
             text_token = config.text_padding_id
         else:
             text_token = sample_text(
-                text_logits[0, 0, -1],
+                text_history.apply(text_logits[0, 0, -1]),
                 temperature=text_temperature,
                 top_k=text_top_k,
                 greedy=greedy,
             )
         if step < frames:
             generated_text.append(text_token)
+            text_history.append(text_token)
         text_finished = text_finished or (
             text_eos_id is not None and text_token == text_eos_id
         )
@@ -257,12 +277,13 @@ def generate_assistant(
                 model.depformer_norms[codebook](depth_output[:, codebook])
             )
             audio_token = sample_text(
-                audio_logits[0],
+                audio_histories[codebook].apply(audio_logits[0]),
                 temperature=audio_temperature,
                 top_k=audio_top_k,
                 greedy=greedy,
             )
             assistant_tokens.append(audio_token)
+            audio_histories[codebook].append(audio_token)
         assistant_frame = torch.tensor(
             assistant_tokens, dtype=torch.long, device=device
         ).view(1, config.num_codebooks, 1)
@@ -327,8 +348,8 @@ def render_tokens(
     return tokenizer.decode(lexical, skip_special_tokens=False), events
 
 
-def main() -> None:
-    args = parse_args()
+def load_runtime(args):
+    """Load a custom checkpoint and codec without loading Cohere."""
     torch.manual_seed(args.seed)
     config = load_config(args)
     device_name = args.device
@@ -378,6 +399,14 @@ def main() -> None:
         mimi_checkpoint, device=mimi_device, num_codebooks=config.num_codebooks
     )
     mimi.eval()
+    return config, tokenizer, model, mimi, checkpoint_step
+
+
+def main() -> None:
+    args = parse_args()
+    penalties = repetition_kwargs(args)
+    config, tokenizer, model, mimi, checkpoint_step = load_runtime(args)
+    mimi_device = next(mimi.parameters()).device
 
     waveform = load_user_waveform(Path(args.audio), args.user_channel, mimi.sample_rate)
     if args.max_seconds is not None:
@@ -398,6 +427,8 @@ def main() -> None:
         audio_top_k=args.audio_top_k,
         greedy=args.greedy,
         text_eos_id=tokenizer.eos_token_id,
+        use_cache=args.kv_cache,
+        **penalties,
     )
     assistant_waveform = mimi.decode(assistant_codes.to(mimi_device))
     assistant_text, assistant_text_events = render_tokens(
@@ -422,6 +453,7 @@ def main() -> None:
             "audio_temperature": args.audio_temperature,
             "audio_top_k": args.audio_top_k,
             "seed": args.seed,
+            **penalties,
         },
         "assistant_text": assistant_text,
         "transcript": {

@@ -414,6 +414,8 @@ def run_training() -> None:
         text_loss_weight=args.text_loss_weight,
         semantic_loss_weight=args.semantic_loss_weight,
         text_padding_weight=args.text_padding_weight,
+        text_mask_probability=0.3,
+        text_mask_excluded_ids=list(tokenizer.all_special_ids),
     )
     model = MoshiFullDuplexModel(config, dtype=dtype, device=device)
     if args.gradient_checkpointing:
@@ -427,6 +429,8 @@ def run_training() -> None:
         temporal_module.can_use_lfm3_conv = lambda _hidden, _weight: False
         print('LFM3 Triton convolution disabled; using PyTorch fallback', flush=True)
     model.train()
+    if primary:
+        print(f'text_mask_probability={config.text_mask_probability} (Temporal input embeddings only; validation unmasked)', flush=True)
 
     mimi = None
     if not args.smoke_test:

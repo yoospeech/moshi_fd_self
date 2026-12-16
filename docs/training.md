@@ -5,6 +5,20 @@
 Run from the repository root. Install the project first; the examples below
 use `python` from the activated environment, not a machine-specific Conda path.
 
+## Text input masking
+
+Training fixes the masking probability at 30% per eligible Temporal input text
+token (independent random draws, not an exact 30% quota per batch). The selected
+text embeddings are zeroed, without replacing token IDs with PAD or changing
+attention masks. PAD, EPAD, INIT, absent frames and tokenizer special tokens
+(including EOS) are protected. Original text targets, loss masks/weights,
+Depth text conditioning and audio inputs/targets are unchanged. Temporal states
+still reflect the corrupted context. Validation and inference disable masking.
+The configuration records the probability and protected token IDs. Old configs
+without these fields remain loadable. This is a local regularization experiment,
+not a claim to reproduce the paper's unspecified masking details. It is distinct
+from `--text-only-fraction`, which removes audio from selected examples.
+
 ## Resident online DDP
 
 Each rank places the trainable model, frozen Mimi, and frozen Cohere on its

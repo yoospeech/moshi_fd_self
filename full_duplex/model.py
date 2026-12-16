@@ -42,6 +42,8 @@ class FullDuplexConfig:
     text_padding_weight: float = 0.5
     text_padding_id: int = 49152
     text_epad_id: int = 49153
+    text_mask_probability: float = 0.0
+    text_mask_excluded_ids: list[int] | None = None
 
     @property
     def text_delay_steps(self) -> int:
@@ -87,6 +89,8 @@ class MoshiFullDuplexModel(LMModel):
     ) -> None:
         if config.text_context_mode != "moshi":
             raise ValueError("This model requires Moshi-style text context")
+        if not 0.0 <= config.text_mask_probability <= 1.0:
+            raise ValueError('text_mask_probability must be between 0 and 1')
         if config.assistant_text_delay_steps != 0:
             raise ValueError(
                 "assistant_text_delay_steps must be 0 for assistant inner-monologue"
@@ -188,6 +192,7 @@ class MoshiFullDuplexModel(LMModel):
         cross_attention_src: torch.Tensor | None = None,
         *,
         cache_state: dict | None = None,
+        text_input_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if cross_attention_src is not None:
             raise ValueError("Hugging Face temporal mode does not use Moshi cross-attention conditions")
@@ -197,6 +202,10 @@ class MoshiFullDuplexModel(LMModel):
             raise ValueError(f"expected {self.num_codebooks} streams, got {codebooks}")
 
         text_hidden = self.text_emb(sequence[:, 0])
+        if text_input_mask is not None:
+            if text_input_mask.shape != sequence[:, 0].shape or text_input_mask.dtype != torch.bool:
+                raise ValueError('text_input_mask must be boolean [batch, frames]')
+            text_hidden = text_hidden.masked_fill(text_input_mask.unsqueeze(-1), 0)
         audio_hidden = torch.zeros_like(text_hidden)
         for index, embedding in enumerate(self.emb):
             audio_hidden = audio_hidden + embedding(sequence[:, index + self.audio_offset])
@@ -269,7 +278,21 @@ class MoshiFullDuplexModel(LMModel):
         # s + acoustic_delay. Inference generates this same delayed timeline.
         delayed = _delay_sequence(self.delays, streams, initial)
         delayed = torch.cat([initial, delayed], dim=2)
-        temporal, text_logits = self.forward_text(delayed[:, :, :-1])
+        temporal_input = delayed[:, :, :-1]
+        probability = self.full_duplex_config.text_mask_probability
+        if self.training and probability > 0:
+            tokens = temporal_input[:, 0]
+            eligible = tokens >= 0
+            excluded = [self.full_duplex_config.text_padding_id,
+                        self.full_duplex_config.text_epad_id,
+                        self.text_initial_token_id,
+                        *(self.full_duplex_config.text_mask_excluded_ids or [])]
+            for token_id in excluded:
+                eligible &= tokens != token_id
+            mask = eligible & (torch.rand(tokens.shape, device=tokens.device) < probability)
+            temporal, text_logits = self.forward_text(temporal_input, text_input_mask=mask)
+        else:
+            temporal, text_logits = self.forward_text(temporal_input)
         text_logits, text_mask = _undelay_sequence(
             self.delays[: self.num_text_streams], text_logits, fill_value=float("nan")
         )

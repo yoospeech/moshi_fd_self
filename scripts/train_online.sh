@@ -24,7 +24,7 @@ mkdir -p "$train_output"
   --alignment-language "${ALIGNMENT_LANGUAGE:-en}" \
   --extraction-batch-size "${EXTRACTION_BATCH_SIZE:-2}" \
   --batch-size "${TRAIN_BATCH_SIZE:-1}" --grad-accum "${GRAD_ACCUM:-4}" \
-  --text-only-fraction "${TEXT_ONLY_FRACTION:-0}" --gradient-checkpointing \
+  --text-only-fraction "${TEXT_ONLY_FRACTION:-0.5}" --gradient-checkpointing \
   --mimi-chunk-seconds 1 \
   --depformer-dim 128 --depformer-heads 4 --depformer-layers 2 \
   --depformer-ffn-dim 512 --num-codebooks 4 \

@@ -21,7 +21,7 @@ from .model import (
     MoshiFullDuplexModel,
     masked_multistream_loss,
 )
-from .dataset import DailyTalkDataset, OnlineAudioDataset, collate_dailytalk, collate_raw_audio
+from .dataset import AlignedAudioDataset, OnlineConversationDataset, make_audio_loader
 from .alignment import COHERE_REPOSITORY, load_cohere, OnlineExtractionBatches
 from .optim import build_optimizer
 from .distributed import TrainingObjective, setup, barrier
@@ -75,6 +75,9 @@ def resolve_model_source(model: str, download_root: str) -> tuple[Path, str | No
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest")
+    parser.add_argument("--dataset", action="append", default=[], metavar="TYPE=PATH",
+                        help="registered online dataset source; repeat to combine sources")
+    parser.add_argument("--otospeech-root", help="extracted otoSpeech directory containing stereo FLAC files and optional JSON sidecars")
     parser.add_argument('--online-extraction', action='store_true')
     parser.add_argument('--extraction-batch-size', type=int, default=8)
     parser.add_argument('--alignment-model', default=COHERE_REPOSITORY)
@@ -151,6 +154,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-words", type=int, default=5)
     parser.add_argument("--min-words-per-second", type=float, default=0.5)
     parser.add_argument("--max-words-per-second", type=float, default=2.5)
+    parser.add_argument('--min-speech-coverage', type=float, default=.05)
+    parser.add_argument('--max-speech-coverage', type=float, default=.8)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--smoke-steps", type=int, default=4)
@@ -355,6 +360,25 @@ def main() -> None:
 
 def run_training() -> None:
     args = parse_args()
+    from .otospeech import OtoSpeechDataset
+    dataset_registry = {"otospeech": OtoSpeechDataset}
+    if args.otospeech_root:
+        if args.dataset:
+            raise SystemExit("use either --dataset or --otospeech-root")
+        args.dataset = [f"otospeech={args.otospeech_root}"]
+    sources = []
+    for spec in args.dataset:
+        kind, _, path = spec.partition("=")
+        if kind not in dataset_registry or not path:
+            raise SystemExit(f"invalid --dataset {spec!r}; expected otospeech=PATH")
+        source = (kind, Path(path).resolve())
+        if source in sources:
+            raise SystemExit(f"duplicate --dataset {spec!r}")
+        sources.append(source)
+    if sources:
+        if args.manifest or args.smoke_test or args.crop_seconds is not None:
+            raise SystemExit("--dataset is incompatible with --manifest, --smoke-test and --crop-seconds")
+        args.online_extraction = True
     if not 0.0 <= args.text_only_fraction <= 1.0:
         raise ValueError("text-only-fraction must be between 0 and 1")
     if args.text_only_fraction > 0 and args.batch_size < 2:
@@ -511,17 +535,27 @@ def run_training() -> None:
         valid_loader = None
         target_steps = args.smoke_steps
     else:
-        if args.manifest is None:
-            raise SystemExit("--manifest is required unless --smoke-test is used")
+        if args.manifest is None and not sources:
+            raise SystemExit("--manifest or --dataset is required unless --smoke-test is used")
         if args.online_extraction:
-            dataset = OnlineAudioDataset(
-                args.manifest, tokenizer, text_padding_id=config.text_padding_id,
+            dataset_options = dict(text_padding_id=config.text_padding_id,
                 text_epad_id=config.text_epad_id, limit=args.data_limit,
-                crop_seconds=args.crop_seconds,
                 min_duration=args.min_duration, max_duration=args.max_duration,
+                min_words=args.min_words, min_words_per_second=args.min_words_per_second,
+                max_words_per_second=args.max_words_per_second,
+                min_speech_coverage=args.min_speech_coverage,
+                max_speech_coverage=args.max_speech_coverage,
             )
+            if sources:
+                adapters = [dataset_registry[kind](path, tokenizer, **dataset_options)
+                            for kind, path in sources]
+                dataset = adapters[0]
+            else:
+                dataset = OnlineConversationDataset(args.manifest, tokenizer,
+                                                    crop_seconds=args.crop_seconds,
+                                                    **dataset_options)
         else:
-            dataset = DailyTalkDataset(
+            dataset = AlignedAudioDataset(
                 args.manifest,
                 tokenizer,
                 sample_rate=24000,
@@ -533,23 +567,42 @@ def run_training() -> None:
                 min_words=args.min_words,
                 min_words_per_second=args.min_words_per_second,
                 max_words_per_second=args.max_words_per_second,
+                min_speech_coverage=args.min_speech_coverage,
+                max_speech_coverage=args.max_speech_coverage,
             )
-        print(
-            f"dataset filter: original={dataset.original_size} kept={len(dataset)} "
-            f"hours={dataset.filtered_hours:.2f} rejected={dataset.rejected}"
-        )
+        for source_dataset in adapters if sources else [dataset]:
+            print(
+                f"dataset filter: original={source_dataset.original_size} kept={len(source_dataset)} "
+                f"hours={source_dataset.filtered_hours:.2f} rejected={source_dataset.rejected}"
+            )
         if not 0.0 < args.valid_ratio < 1.0:
             raise SystemExit("--valid-ratio must be between 0 and 1")
         valid_size = max(1, round(len(dataset) * args.valid_ratio))
         train_size = len(dataset) - valid_size
-        if train_size < 1:
-            raise SystemExit("validation split leaves no training samples")
-        split_generator = torch.Generator().manual_seed(args.seed)
-        train_dataset, valid_dataset = random_split(
-            dataset,
-            [train_size, valid_size],
-            generator=split_generator,
-        )
+        if sources:
+            from torch.utils.data import ConcatDataset, Subset
+            combined = ConcatDataset(adapters)
+            groups = [(kind, adapter.session_group(i))
+                      for (kind, _), adapter in zip(sources, adapters, strict=True)
+                      for i in range(len(adapter))]
+            sessions = sorted(set(groups))
+            if len(sessions) < 2:
+                raise ValueError("online dataset sources require at least two eligible sessions")
+            order = torch.randperm(len(sessions), generator=torch.Generator().manual_seed(args.seed))
+            count = min(len(sessions) - 1, max(1, round(len(sessions) * args.valid_ratio)))
+            held_out = {sessions[i] for i in order[:count].tolist()}
+            train_dataset = Subset(combined, [i for i, group in enumerate(groups)
+                                              if group not in held_out])
+            valid_dataset = Subset(combined, [i for i, group in enumerate(groups)
+                                              if group in held_out])
+            train_size, valid_size = len(train_dataset), len(valid_dataset)
+        else:
+            if train_size < 1:
+                raise SystemExit("validation split leaves no training samples")
+            train_dataset, valid_dataset = random_split(
+                dataset, [train_size, valid_size],
+                generator=torch.Generator().manual_seed(args.seed),
+            )
         output_dir = Path(args.output)
         if primary:
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -558,6 +611,9 @@ def run_training() -> None:
                     {
                         "seed": args.seed,
                         "valid_ratio": args.valid_ratio,
+                        "sources": [{"type": kind, "path": str(path), "size": len(adapter)}
+                                    for (kind, path), adapter in zip(sources, adapters)]
+                                   if sources else [],
                         "train_indices": train_dataset.indices,
                         "valid_indices": valid_dataset.indices,
                     },
@@ -572,22 +628,22 @@ def run_training() -> None:
                 train_dataset, num_replicas=world_size, rank=rank,
                 seed=args.seed, shuffle=True, drop_last=True,
             )
-        loader = DataLoader(
+        loader = make_audio_loader(
             train_dataset,
             batch_size=args.extraction_batch_size if args.online_extraction else args.batch_size,
             shuffle=train_sampler is None,
             sampler=train_sampler,
             num_workers=args.num_workers,
             pin_memory=device.type == "cuda",
-            collate_fn=collate_raw_audio if args.online_extraction else collate_dailytalk,
+            online=args.online_extraction,
         )
-        valid_loader = DataLoader(
+        valid_loader = make_audio_loader(
             valid_dataset,
             batch_size=args.extraction_batch_size if args.online_extraction else args.batch_size,
             shuffle=False,
             num_workers=args.num_workers,
             pin_memory=device.type == "cuda",
-            collate_fn=collate_raw_audio if args.online_extraction else collate_dailytalk,
+            online=args.online_extraction,
         )
         if args.online_extraction:
             processor, cohere = load_cohere(args.alignment_model,
@@ -595,7 +651,8 @@ def run_training() -> None:
                                            dtype=dtype)
             loader = OnlineExtractionBatches(loader, dataset, processor, cohere,
                                              args.batch_size, args.alignment_language,
-                                             offload_device=device if args.alignment_cpu_offload else None)
+                                             offload_device=device if args.alignment_cpu_offload else None,
+                                             synchronize_ranks=world_size > 1)
             valid_loader = OnlineExtractionBatches(valid_loader, dataset, processor, cohere,
                                                    args.batch_size, args.alignment_language,
                                                    offload_device=device if args.alignment_cpu_offload else None)
@@ -607,6 +664,7 @@ def run_training() -> None:
     step = 0
     epoch = 0
     while step < target_steps:
+        epoch_start_step = step
         if train_sampler is not None:
             train_sampler.set_epoch(epoch)
         for batch in batches:
@@ -714,6 +772,10 @@ def run_training() -> None:
                 barrier()
             if step >= target_steps:
                 break
+        if isinstance(batches, OnlineExtractionBatches) and primary:
+            print(f'online filter cumulative: {dict(batches.filter_stats)}', flush=True)
+        if step == epoch_start_step:
+            raise RuntimeError('no accepted training batches this epoch; inspect online filter statistics/thresholds')
         epoch += 1
 
     barrier()

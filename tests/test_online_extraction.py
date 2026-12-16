@@ -84,6 +84,9 @@ class OnlineTests(unittest.TestCase):
         dataset.tokenizer = Mock()
         dataset.tokenizer.encode.return_value = [3]
         dataset.frame_rate = 12.5
+        dataset.sample_rate = 24000
+        from full_duplex.filtering import AlignmentFilter
+        dataset.alignment_filter = AlignmentFilter(min_duration=0, min_words=1)
         dataset.text_padding_id, dataset.text_epad_id = 10, 11
         model = Mock(device='cpu', dtype=torch.float32)
         model.generate.return_value = SimpleNamespace(sequences=None, alignment_logits=None)

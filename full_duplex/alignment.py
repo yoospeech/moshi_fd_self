@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from typing import Any
+from collections import Counter
 
 
 COHERE_REPOSITORY = "CohereLabs/cohere-transcribe-2.0-nano"
@@ -37,14 +38,33 @@ class OnlineExtractionBatches:
     """Extract once per raw batch, then yield bounded training microbatches."""
 
     def __init__(self, loader, dataset, processor, model, batch_size, language=None,
-                 offload_device=None):
+                 offload_device=None, synchronize_ranks=False):
         self.loader, self.dataset = loader, dataset
         self.processor, self.model = processor, model
         self.batch_size, self.language = batch_size, language
         self.offload_device = offload_device
+        self.synchronize_ranks = synchronize_ranks
+        self.filter_stats = Counter()
+
+    def _synchronize_count(self, count):
+        """All training ranks emit equal batches even when rejection rates differ.
+
+        Called once per raw extraction batch. Validation is rank-zero-only and
+        must leave synchronize_ranks=False. Excess valid examples are explicitly
+        dropped, not replaced with invalid examples or duplicated.
+        """
+        if not self.synchronize_ranks:
+            return count
+        import torch
+        import torch.distributed as dist
+        if not dist.is_initialized():
+            return count
+        device = self.model.device if dist.get_backend() == 'nccl' else 'cpu'
+        value = torch.tensor(count, device=device, dtype=torch.long)
+        dist.all_reduce(value, op=dist.ReduceOp.MIN)
+        return int(value.item())
 
     def __iter__(self):
-        import math
         import torch
         from torchaudio.functional import resample
         from .dataset import collate_dailytalk
@@ -87,15 +107,10 @@ class OnlineExtractionBatches:
                         audio_chunk_index=inputs['audio_chunk_index'],
                     )
                 for i, result in zip(indices, results, strict=True):
-                    frames = max(1, math.ceil(raw[i]['waveform'].numel() / 1920))
                     alignments = [[w['text'], w['timestamp'], 'ASSISTANT']
-                                  for w in result['chunks'] if None not in w['timestamp']]
-                    tokens = self.dataset._aligned_text_stream(
-                        alignments, frames, shift_collisions=True,
-                    )
-                    prepared[i] = {**raw[i], 'assistant_text_tokens': tokens,
-                                   'audio_frame_length': frames,
-                                   'assistant_text_frame_length': tokens.numel()}
+                                  for w in result['chunks']]
+                    reason, prepared[i] = self.dataset.prepare_aligned_sample(raw[i], alignments)
+                    self.filter_stats[reason or 'accepted'] += 1
                 del inputs, logits
                 if not forced:
                     del output
@@ -104,5 +119,9 @@ class OnlineExtractionBatches:
             if self.offload_device is not None:
                 self.model.to('cpu')
                 torch.cuda.empty_cache()
+            prepared = [item for item in prepared if item is not None]
+            shared_count = self._synchronize_count(len(prepared))
+            self.filter_stats['ddp_excess'] += len(prepared)-shared_count
+            prepared = prepared[:shared_count]
             for start in range(0, len(prepared), self.batch_size):
                 yield collate_dailytalk(prepared[start:start+self.batch_size])

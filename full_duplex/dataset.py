@@ -11,13 +11,14 @@ import sphn
 import torch
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizerBase
+from .filtering import AlignmentFilter
 
 
 class TextAlignmentCollision(ValueError):
     """Two lexical tokens cannot fit on the same fixed text timeline."""
 
 
-class DailyTalkDataset(Dataset[dict[str, Any]]):
+class AlignedAudioDataset(Dataset[dict[str, Any]]):
     """Read target speech and word-level alignments from DailyTalkContiguous.
 
     Audio tokenization intentionally happens after collation so frozen Mimi can
@@ -52,6 +53,10 @@ class DailyTalkDataset(Dataset[dict[str, Any]]):
         self.text_epad_id = text_epad_id
         self.user_channel = user_channel
         self.assistant_channel = assistant_channel
+        self.alignment_filter = AlignmentFilter(
+            min_duration, max_duration, min_words, min_words_per_second,
+            max_words_per_second, min_speech_coverage, max_speech_coverage,
+        )
         with self.manifest.open(encoding="utf-8") as handle:
             raw_entries = [json.loads(line) for line in handle if line.strip()]
         self.original_size = len(raw_entries)
@@ -78,43 +83,9 @@ class DailyTalkDataset(Dataset[dict[str, Any]]):
             inner_monologue_alignments = json.loads(
                 audio_path.with_suffix(".json").read_text(encoding="utf-8")
             )["alignments"]
-            word_count = len(inner_monologue_alignments)
-            if word_count < min_words:
-                self.rejected["words"] += 1
-                continue
-            words_per_second = word_count / duration
-            if not min_words_per_second <= words_per_second <= max_words_per_second:
-                self.rejected["words_per_second"] += 1
-                continue
-            intervals = []
-            invalid = False
-            for _word, timestamps, _speaker in inner_monologue_alignments:
-                start, end = map(float, timestamps)
-                if start < 0 or end < start or end > duration + 0.25:
-                    invalid = True
-                    break
-                intervals.append((max(0.0, start), min(duration, end)))
-            if invalid:
-                self.rejected["alignment"] += 1
-                continue
-            intervals.sort()
-            merged: list[list[float]] = []
-            for start, end in intervals:
-                if not merged or start > merged[-1][1]:
-                    merged.append([start, end])
-                else:
-                    merged[-1][1] = max(merged[-1][1], end)
-            speech_coverage = sum(end - start for start, end in merged) / duration
-            if not min_speech_coverage <= speech_coverage <= max_speech_coverage:
-                self.rejected["speech_coverage"] += 1
-                continue
-            try:
-                self._aligned_text_stream(
-                    inner_monologue_alignments,
-                    max(1, math.ceil(duration * self.frame_rate)),
-                )
-            except TextAlignmentCollision:
-                self.rejected["text_collision"] += 1
+            reason, _tokens = self.filter_alignments(inner_monologue_alignments, duration)
+            if reason:
+                self.rejected[reason] += 1
                 continue
             self.entries.append(
                 {
@@ -132,6 +103,29 @@ class DailyTalkDataset(Dataset[dict[str, Any]]):
     def _word_tokens(self, word: str) -> list[int]:
         # Preserve SmolLM2's word-boundary BPE form for every aligned word.
         return self.tokenizer.encode(" " + word, add_special_tokens=False)
+
+    def filter_alignments(self, alignments, duration):
+        """Shared legacy/online acceptance, including strict BPE collisions."""
+        reason = self.alignment_filter.rejection_reason(alignments, duration)
+        if reason:
+            return reason, None
+        try:
+            tokens = self._aligned_text_stream(
+                alignments, max(1, math.ceil(duration*self.frame_rate)),
+            )
+        except TextAlignmentCollision:
+            return 'text_collision', None
+        return None, tokens
+
+    def prepare_aligned_sample(self, item, alignments):
+        """Raw dataset contract -> accepted training item (or rejection reason)."""
+        duration = item['waveform'].numel()/self.sample_rate
+        reason, tokens = self.filter_alignments(alignments, duration)
+        if reason:
+            return reason, None
+        frames = max(1, math.ceil(duration*self.frame_rate))
+        return None, {**item, 'assistant_text_tokens':tokens,
+                      'audio_frame_length':frames, 'assistant_text_frame_length':tokens.numel()}
 
     def _aligned_text_stream(
         self, alignments: list[Any], frame_length: int, *, shift_collisions: bool = False
@@ -212,11 +206,16 @@ class DailyTalkDataset(Dataset[dict[str, Any]]):
         }
 
 
-class OnlineAudioDataset(DailyTalkDataset):
+DailyTalkDataset = AlignedAudioDataset  # Backward-compatible legacy import.
+
+
+class OnlineConversationDataset(AlignedAudioDataset):
     """Load stereo audio only; extraction runs in the parent training process."""
 
     def __init__(self, manifest, tokenizer, *, text_padding_id, text_epad_id,
-                 limit=None, crop_seconds=None, min_duration=5.0, max_duration=200.0):
+                 limit=None, crop_seconds=None, min_duration=5.0, max_duration=200.0,
+                 min_words=5, min_words_per_second=.5, max_words_per_second=2.5,
+                 min_speech_coverage=.05, max_speech_coverage=.8):
         if limit is not None and limit < 1:
             raise ValueError('data-limit must be positive')
         if crop_seconds is not None and crop_seconds <= 0:
@@ -232,6 +231,10 @@ class OnlineAudioDataset(DailyTalkDataset):
         self.sample_rate, self.frame_rate = 24000, 12.5
         self.user_channel, self.assistant_channel = 1, 0
         self.crop_seconds = crop_seconds
+        self.alignment_filter = AlignmentFilter(
+            min_duration, max_duration, min_words, min_words_per_second,
+            max_words_per_second, min_speech_coverage, max_speech_coverage,
+        )
         with self.manifest.open(encoding='utf-8') as handle:
             rows = [json.loads(line) for line in handle if line.strip()]
         self.original_size = len(rows)
@@ -282,8 +285,20 @@ class OnlineAudioDataset(DailyTalkDataset):
         }
 
 
+OnlineAudioDataset = OnlineConversationDataset  # Existing manifests/APIs still work.
+
+
 def collate_raw_audio(batch):
     return batch
+
+
+def make_audio_loader(dataset, *, batch_size, online=True, sampler=None,
+                      shuffle=False, num_workers=0, pin_memory=False):
+    """Common loader/collate construction for every dataset adapter."""
+    from torch.utils.data import DataLoader
+    return DataLoader(dataset, batch_size=batch_size, sampler=sampler, shuffle=shuffle,
+                      num_workers=num_workers, pin_memory=pin_memory,
+                      collate_fn=collate_raw_audio if online else collate_dailytalk)
 
 
 def collate_dailytalk(batch: list[dict[str, Any]]) -> dict[str, Any]:

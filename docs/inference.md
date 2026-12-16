@@ -53,6 +53,33 @@ configured temperatures/top-k. EOS latches text generation to PAD; audio
 generation continues for the fixed input-plus-tail duration. This reference
 CLI does not automatically detect the end of an assistant turn.
 
+### Repetition penalties (WAV CLI and microphone server)
+
+Both entry points accept these optional controls, including with greedy decoding:
+
+```bash
+--text-repetition-penalty 1.1 --text-repetition-window 64 \
+--audio-repetition-penalty 1.02 --audio-repetition-window 16
+```
+
+These are experimental comparison settings, not tuned quality recommendations.
+Both penalties default to `1.0` (disabled), preserving previous decoding.
+Values must be finite and at least 1; windows must be positive integers.
+Repeated positive logits are divided by the penalty, negative logits multiplied,
+before temperature/top-k/argmax. A token is penalized once regardless of its
+frequency in the window. History uses only already-generated tokens.
+
+Text history counts ordinary tokens, excluding PAD, EPAD, EOS and INIT.
+Each assistant audio codebook has its own history of generated tokens over
+the last 16 frames by default (1.28 seconds at 12.5Hz). User audio and forced
+startup/flush tokens are not penalized or added to histories. Audio penalties
+can suppress legitimate silence/sustained sounds; enable only for A/B listening.
+Every microphone connection starts with fresh histories. WAV output JSON records
+all four settings under `decoding`; WebSocket `ready` also includes them.
+
+The text rule follows Moshi's Rust multistream implementation. Audio repetition
+penalties are a repository-specific experiment, not an upstream Moshi default.
+
 ## Output contract
 
 The stereo WAV contains generated assistant speech on channel 0 and the selected
@@ -94,10 +121,51 @@ Moshi checkpoints and `LMGen` are not drop-in substitutes for this model.
 
 ## Limits to interpreting a sample
 
-The reference loop recomputes Temporal history and does not implement a
-streaming KV cache. Long inputs can therefore be slow. Mimi's streaming
-training encoder does not make this entire inference CLI a real-time server;
-inference currently encodes the selected user waveform in one call.
+The WAV CLI uses the Temporal KV cache by default; `--no-kv-cache` selects
+the full-prefix reference loop. It still encodes the selected user waveform
+in one call. The separate microphone server streams Mimi in 1920-sample frames.
+
+## Local microphone demo
+
+```bash
+CUDA_VISIBLE_DEVICES=0 NO_TORCH_COMPILE=1 NO_CUDA_GRAPH=1 USE_HUB_KERNELS=NO \
+python demo_server.py \
+  --checkpoint runs/resident_ddp_online/checkpoint_00060000.pt
+```
+
+Open http://127.0.0.1:8998 and click Start (시작). Use headphones. The demo
+Settings panel loads the server's defaults and allows per-session overrides
+for both penalties, both windows and greedy/sampling decoding. Changes apply
+when Start is clicked; controls are locked while connected and unlocked after
+Stop. Browser overrides do not modify server defaults. Penalties are limited
+to 1–10 and windows to 1–4096 in the web demo, with server-side validation.
+The status line shows the settings actually acknowledged by the server.
+
+The demo
+requires a browser supporting a 24kHz AudioContext. Remote microphone access
+requires HTTPS or an SSH port forward to localhost; the server binds only
+localhost by default. There is no public tunnel or authentication.
+
+Only one session is accepted at a time. Each connection resets Temporal KV
+cache, delayed audio buffers and Mimi streaming state. Sessions default to
+60 seconds (`--max-session-seconds`), with the model context as a hard limit.
+Greedy decoding is the default; `--sample` enables sampling. Cohere is not
+loaded. User audio arrives as float32 PCM, assistant audio returns as float32
+PCM, both at 24kHz. The acoustic delay introduces one frame of output startup.
+The browser ends a session if inference falls more than roughly 2 seconds
+behind input, rather than accumulating unbounded lag. This is a minimal
+single-user demo, not the upstream Moshi server or a production service.
+
+For a headless WebSocket check against a running server:
+
+```bash
+python scripts/test_demo_server.py \
+  --audio /data/db/daily-talk-contiguous/data_stereo/0.wav
+```
+
+This saves the generated waveform and reports wall time / generated duration
+(real-time factor). It does not test browser microphone permissions, physical
+audio playback, or subjective speech quality.
 
 Checkpoints must have compatible `text_context_mode`, codebook count, and
 delay pattern. Old five-stream/text-only checkpoints cannot be loaded as the

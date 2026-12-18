@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import math
 from pathlib import Path
 
 import torch
@@ -23,6 +24,8 @@ class EmiliaDuplexDataset(AlignedAudioDataset, dataset_name="emiliaduplex"):
 
     @staticmethod
     def add_arguments(parser):
+        parser.add_argument("--legacy-emilia-order", action="store_true", dest="reconstruct_order",
+                            help="estimate the first epoch order for an old single-GPU EmiliaDuplex run")
         parser.add_argument("--emiliaduplex-root", help="EmiliaDuplex Parquet directory")
         parser.add_argument("--emiliaduplex-language", help="keep rows with this language code")
         parser.add_argument("--emiliaduplex-use-turn-text", action="store_true",
@@ -30,7 +33,8 @@ class EmiliaDuplexDataset(AlignedAudioDataset, dataset_name="emiliaduplex"):
 
     @staticmethod
     def validate_arguments(args, selected):
-        if not selected and (args.emiliaduplex_use_turn_text or args.emiliaduplex_language):
+        if not selected and (args.emiliaduplex_use_turn_text or args.emiliaduplex_language
+                             or args.reconstruct_order):
             raise SystemExit("EmiliaDuplex options require EmiliaDuplex data")
         if args.emiliaduplex_use_turn_text and args.crop_seconds is not None:
             raise SystemExit("--crop-seconds cannot be combined with --emiliaduplex-use-turn-text")
@@ -38,6 +42,14 @@ class EmiliaDuplexDataset(AlignedAudioDataset, dataset_name="emiliaduplex"):
     @staticmethod
     def dataset_options(args):
         return dict(language=args.emiliaduplex_language, use_turn_text=args.emiliaduplex_use_turn_text)
+
+    def prepare_legacy_sample(self, item, alignments):
+        """The original trainer kept every row and ignored missing timestamps."""
+        frames = max(1, math.ceil(item["waveform"].numel() * self.frame_rate / self.sample_rate))
+        words = [entry for entry in alignments if None not in entry[1]]
+        tokens = self._moshi_text_stream(words, frames)
+        return None, dict(item, assistant_text_tokens=tokens, audio_frame_length=frames,
+                          assistant_text_frame_length=len(tokens))
 
     required_columns = {"audio", "sample_rate_hz", "duration_samples", "session_id", "language"}
 

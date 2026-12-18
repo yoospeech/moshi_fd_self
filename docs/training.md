@@ -182,26 +182,69 @@ includes EPAD, so it is not a pure word accuracy, WER, or CER measurement.
 Codebook accuracy alone does not establish speech quality.
 
 The current rank-0 validation uses acoustic context on all examples. DDP
-training metrics are averaged across ranks at log intervals. The split is a
-seeded random split of rows, not a speaker/session-aware benchmark.
+training metrics are averaged across ranks at log intervals. The legacy manifest uses a seeded row split. Registered datasets use session groups.
+Resume keeps the saved split.
 
 ```bash
 tensorboard --logdir runs/resident_ddp_online/tensorboard
 ```
 
-## Outputs and current limitations
+## Resume training
 
-Rank 0 writes `split.json`, TensorBoard events, `config.json`, and
-`checkpoint_XXXXXXXX.pt`. Checkpoints contain model state, optimizer state,
-optimizer type, and microstep. `config.json` stores model architecture/timing;
-it does not record every training/extraction CLI option. Retain the launch
-command and environment details with each experiment.
+Append `--resume PATH` to the original training command and keep the original
+data sources, optimizer type, batch settings, seed, filters and rank count.
+Use the same software and unchanged source files. The training target is
+absolute. With a checkpoint at 7,000 and `--steps 100000`, the next microstep
+is 7,001. Training after the last completed checkpoint must be repeated.
 
-There is currently **no training resume CLI**, LR scheduler, automatic segment
-subdivision in the online loader, or automatic audio-quality evaluation. Length
-bounds filter recordings rather than cutting them. Saved optimizer state alone
-does not provide a supported resume workflow. Do not reuse a run directory
-expecting an automatic continuation.
+```bash
+TRAIN_OUTPUT=runs/continued TRAIN_STEPS=100000 \
+bash scripts/train_online.sh --dataset /data/behavior-sd/train \
+  --resume runs/original/checkpoint_00007000.pt
+```
+
+Rank 0 atomically replaces each checkpoint after an optimizer update. A save
+due partway through gradient accumulation waits for the next completed update.
+The file contains the model configuration, weights, optimizer (including saved
+learning rates), split, epoch, shuffled index order, per-rank offset and PyTorch
+RNG state. It also includes the remaining accepted indices and text targets
+from a partially consumed extraction batch. Workers may re-read that audio,
+but the trainer skips examples already used and does not repeat ASR for the
+pending targets. Prefetched samples do not advance the saved cursor.
+
+The loader checks the ordered dataset metadata and training settings on resume.
+It does not hash audio payloads. Changing hardware or nondeterministic model
+operations can still affect future filtering and training. Use a separate output
+directory when branching from an earlier checkpoint. Do not run two writers
+against one output directory.
+
+### Migrate the old single-GPU EmiliaDuplex run
+
+The original `to_server_duplexemiliat` files contain no sampler cursor or RNG
+state. Keep the original `config.json` and `split.json` beside the checkpoint.
+For the first epoch only, `--legacy-emilia-order` estimates the original
+PyTorch shuffle using the original seed and loader initialization. It assumes
+one GPU, equal extraction and training batch sizes, unchanged dataset order,
+no rejected rows after extraction, and a completed accumulation window.
+The original order cannot be verified from those files. The legacy path keeps
+the original alignment behavior and reads the saved masking configuration.
+
+For the English LFM3 run, set `OLD_RUN` to the original output directory and
+activate the original Python environment. Select a completely written file.
+
+```bash
+TRAIN_PYTHON="$(command -v python)" NUM_GPUS=1 \
+EMILIADUPLEX_ROOT="$HOME/Documents/DB/EmiliaDuplex/validation" \
+EMILIADUPLEX_LANGUAGE=en EXTRACTION_BATCH_SIZE=4 TRAIN_BATCH_SIZE=4 \
+GRAD_ACCUM=2 MAX_DURATION=150 TRAIN_STEPS=100000 \
+TRAIN_OUTPUT=runs/lfm3_emilia_continued \
+bash scripts/train_online.sh --disable-lfm3-triton \
+  --resume "$OLD_RUN/checkpoint_00007000.pt" --legacy-emilia-order
+```
+
+At step 7,000 this skips 28,000 of the 59,624 shuffled training rows. Subsequent
+checkpoints store the actual order and cursor. Omit `--legacy-emilia-order`
+when resuming one of those checkpoints. The next epoch uses the new sampler.
 
 ## What has been verified
 

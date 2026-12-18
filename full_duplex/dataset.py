@@ -390,6 +390,7 @@ def make_audio_loader(dataset, *, batch_size, online=True, sampler=None,
     return DataLoader(dataset, batch_size=batch_size, sampler=sampler, shuffle=shuffle,
                       num_workers=num_workers, pin_memory=pin_memory,
                       multiprocessing_context="spawn" if num_workers else None,
+                      generator=torch.Generator().manual_seed(0),
                       collate_fn=collate_raw_audio if online else collate_dailytalk)
 
 

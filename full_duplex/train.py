@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import importlib
-import json
 from pathlib import Path
 
 import torch
@@ -13,7 +12,7 @@ import torch.distributed as dist
 from huggingface_hub import snapshot_download
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, random_split
-from torch.utils.data.distributed import DistributedSampler
+from torch.utils.data import ConcatDataset
 from transformers import AutoTokenizer
 
 from .model import (
@@ -24,6 +23,10 @@ from .model import (
 from .dataset import make_audio_loader
 from .datasets import add_dataset_arguments, build_datasets, resolve_sources, split_sessions
 from .alignment import COHERE_REPOSITORY, load_cohere, OnlineExtractionBatches
+from .checkpoint import (
+    ResumeSampler, check_settings, dataset_fingerprint, legacy_order, read_checkpoint, restore_optimizer,
+    restore_rng, restore_split, save_checkpoint, training_settings, write_json,
+)
 from .optim import build_optimizer
 from .distributed import TrainingObjective, setup, barrier
 
@@ -116,6 +119,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mimi-checkpoint")
     parser.add_argument("--mimi-repo", default=moshi_loaders.DEFAULT_REPO)
     parser.add_argument("--mimi-device", help="e.g. cuda:1; defaults to the training device")
+    parser.add_argument("--resume", type=Path, help="resume from a training checkpoint; --steps is the total target")
     parser.add_argument("--output", default="runs/full_duplex")
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument(
@@ -169,16 +173,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--smoke-steps", type=int, default=4)
     parser.add_argument("--print-model", action="store_true", help="print the full PyTorch module tree")
     return parser.parse_args()
-
-
-def save_checkpoint(model: MoshiFullDuplexModel, optimizer: torch.optim.Optimizer, step: int, output: Path) -> None:
-    output.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {"model": model.state_dict(), "optimizer": optimizer.state_dict(), "step": step,
-         "optimizer_type": f'{type(optimizer).__module__}.{type(optimizer).__name__}'},
-        output / f"checkpoint_{step:08d}.pt",
-    )
-    (output / "config.json").write_text(json.dumps(model.checkpoint_metadata(), indent=2), encoding="utf-8")
 
 
 def print_model_summary(
@@ -383,6 +377,45 @@ def run_training() -> None:
     primary = rank == 0
     if world_size > 1 and args.mimi_device is not None:
         raise ValueError("DDP assigns Mimi to each rank's local device; omit --mimi-device")
+    settings = training_settings(args, world_size)
+    progress = dict(epoch=0, offset=0)
+    pending = []
+    start_step = 0
+    saved_split = saved_rng = saved_config = None
+    legacy = getattr(args, "reconstruct_order", False)
+    if legacy and not args.resume:
+        raise ValueError("--legacy-emilia-order requires --resume")
+    if args.resume:
+        if args.smoke_test:
+            raise ValueError("--resume cannot be used with --smoke-test")
+        package, saved_config = read_checkpoint(args.resume, args.steps)
+        start_step, saved_split = package["step"], package["split"]
+        if "progress" in package:
+            check_settings(package["settings"], settings)
+            progress = package["progress"]
+            state = package["rank_states"][rank]
+            saved_rng, pending = state["rng"], state["pending"]
+            legacy = progress.get("legacy_alignment", False)
+        elif legacy:
+            if "sources" in saved_split:
+                raise ValueError("expected a legacy EmiliaDuplex split")
+            if (world_size != 1 or not args.online_extraction or len(sources) != 1
+                    or args.extraction_batch_size != args.batch_size
+                    or saved_split["seed"] != args.seed or start_step % args.grad_accum):
+                raise ValueError("legacy reconstruction needs the original seed, one GPU/source, "
+                                 "equal extraction and training batches and a complete update")
+            progress["offset"] = start_step * args.batch_size
+            if progress["offset"] >= len(saved_split["train_indices"]):
+                raise ValueError("legacy order reconstruction only supports the first epoch")
+        else:
+            raise ValueError("checkpoint lacks a sample cursor; use --legacy-emilia-order only for "
+                             "the original single-GPU EmiliaDuplex run")
+        args.model = saved_config.temporal_model
+        if args.trust_remote_code is None:
+            args.trust_remote_code = saved_config.trust_remote_code
+        existing = Path(args.output).glob("checkpoint_[0-9]*.pt")
+        if any(int(f.stem[11:]) > start_step for f in existing if f.stem[11:].isdigit()):
+            raise ValueError("output has newer checkpoints; choose a separate --output")
     torch.manual_seed(args.seed)
     dtype = torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
 
@@ -431,7 +464,15 @@ def run_training() -> None:
         text_mask_probability=0.3,
         text_mask_excluded_ids=list(tokenizer.all_special_ids),
     )
+    if saved_config is not None:
+        if saved_config.text_card != config.text_card:
+            raise ValueError("resume tokenizer vocabulary differs from the checkpoint")
+        config = saved_config
+        config.temporal_model = model_name
+        config.trust_remote_code = trust_remote_code
     model = MoshiFullDuplexModel(config, dtype=dtype, device=device)
+    if args.resume:
+        model.load_state_dict(package.pop("model"), strict=True)
     if args.gradient_checkpointing:
         model.transformer.gradient_checkpointing_enable(
             gradient_checkpointing_kwargs={'use_reentrant': False},
@@ -505,6 +546,10 @@ def run_training() -> None:
         name=args.optimizer,
         device=device,
     )
+    if args.resume:
+        restore_optimizer(optimizer, package)
+        del package
+        print(f"Resumed {args.resume} at microstep {start_step}, next step {start_step + 1}", flush=True)
     print(f'rank={rank} optimizer={args.optimizer}', flush=True)
 
     if args.smoke_test:
@@ -538,7 +583,15 @@ def run_training() -> None:
             raise SystemExit("--valid-ratio must be between 0 and 1")
         valid_size = max(1, round(len(dataset) * args.valid_ratio))
         train_size = len(dataset) - valid_size
-        if sources:
+        fingerprint = dataset_fingerprint(adapters)
+        source_info = [{"type": kind, "path": str(path), "size": len(adapter),
+                        "options": adapter.dataset_options(args)}
+                       for (kind, path), adapter in zip(sources, adapters)] if sources else []
+        if saved_split is not None:
+            combined = ConcatDataset(adapters) if sources else dataset
+            train_dataset, valid_dataset = restore_split(combined, saved_split, source_info, fingerprint)
+            train_size, valid_size = len(train_dataset), len(valid_dataset)
+        elif sources:
             train_dataset, valid_dataset = split_sessions(
                 adapters, sources, args.valid_ratio, args.seed,
             )
@@ -551,34 +604,17 @@ def run_training() -> None:
                 generator=torch.Generator().manual_seed(args.seed),
             )
         output_dir = Path(args.output)
-        if primary:
-            output_dir.mkdir(parents=True, exist_ok=True)
-            (output_dir / "split.json").write_text(
-                json.dumps(
-                    {
-                        "seed": args.seed,
-                        "valid_ratio": args.valid_ratio,
-                        "sources": [{"type": kind, "path": str(path), "size": len(adapter)}
-                                    for (kind, path), adapter in zip(sources, adapters)]
-                                   if sources else [],
-                        "train_indices": train_dataset.indices,
-                        "valid_indices": valid_dataset.indices,
-                    },
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-        if world_size > 1:
-            if train_size < world_size:
-                raise ValueError("training split must contain at least one sample per rank")
-            train_sampler = DistributedSampler(
-                train_dataset, num_replicas=world_size, rank=rank,
-                seed=args.seed, shuffle=True, drop_last=True,
-            )
+        split = dict(seed=args.seed, valid_ratio=saved_split["valid_ratio"] if saved_split else args.valid_ratio,
+                     sources=source_info, fingerprint=fingerprint, train_indices=train_dataset.indices, valid_indices=valid_dataset.indices)
+        if primary and (not args.resume or output_dir.resolve() != args.resume.resolve().parent):
+            write_json(output_dir / "split.json", split)
+        if train_size < world_size:
+            raise ValueError("training split must contain at least one sample per rank")
+        train_sampler = ResumeSampler(train_size, rank, world_size, args.seed, progress)
         loader = make_audio_loader(
             train_dataset,
             batch_size=args.extraction_batch_size if args.online_extraction else args.batch_size,
-            shuffle=train_sampler is None,
+            shuffle=False,
             sampler=train_sampler,
             num_workers=args.num_workers,
             pin_memory=device.type == "cuda",
@@ -603,18 +639,30 @@ def run_training() -> None:
             valid_loader = OnlineExtractionBatches(valid_loader, dataset, processor, cohere,
                                                    args.batch_size, args.alignment_language,
                                                    offload_device=device if args.alignment_cpu_offload else None)
+            loader.resume_pending = pending
+            loader.legacy_alignment = valid_loader.legacy_alignment = legacy
+            if legacy and "order" not in progress:
+                train_sampler.order = legacy_order(train_size, torch.get_rng_state())
+                print("WARNING: reconstructed legacy sample order from the original RNG setup; "
+                      "it was not recorded and cannot be verified.", flush=True)
         print(f"dataset split: train={train_size} valid={valid_size} seed={args.seed}")
         batches = loader
         target_steps = args.steps
 
     optimizer.zero_grad(set_to_none=True)
-    step = 0
-    epoch = 0
+    step = start_step
+    epoch = progress["epoch"]
+    if saved_rng:
+        restore_rng(saved_rng, device)
+    save_due = False
     while step < target_steps:
         epoch_start_step = step
         if train_sampler is not None:
             train_sampler.set_epoch(epoch)
+        consumed = 0
         for batch in batches:
+            if not args.smoke_test:
+                consumed += len(batch["ids"])
             if args.smoke_test:
                 streams = batch["streams"].to(device, non_blocking=True).clone()
                 acoustic_mask = acoustic_prompt_mask(
@@ -639,8 +687,9 @@ def run_training() -> None:
                 if device.type == "cuda"
                 else contextlib.nullcontext()
             )
-            sync = (step + 1) % args.grad_accum == 0 or step + 1 == target_steps
-            accumulation_size = min(args.grad_accum, target_steps - (step // args.grad_accum) * args.grad_accum)
+            local_step = step - start_step
+            sync = (local_step + 1) % args.grad_accum == 0 or step + 1 == target_steps
+            accumulation_size = min(args.grad_accum, target_steps - step + local_step % args.grad_accum)
             sync_context = objective.no_sync() if world_size > 1 and not sync else contextlib.nullcontext()
             with sync_context:
                 with autocast:
@@ -681,8 +730,7 @@ def run_training() -> None:
                     f"{rq_log}",
                     flush=True,
                 )
-            if primary and not args.smoke_test and step % args.save_every == 0:
-                save_checkpoint(model, optimizer, step, Path(args.output))
+            save_due |= step % args.save_every == 0 or step == target_steps
             validate = valid_loader is not None and step % args.valid_every == 0
             if validate:
                 barrier()
@@ -717,17 +765,24 @@ def run_training() -> None:
                 )
             if validate:
                 barrier()
+            if not args.smoke_test and save_due and sync:
+                online = isinstance(batches, OnlineExtractionBatches)
+                cursor = dict(epoch=epoch, order=train_sampler.order,
+                              offset=train_sampler.offset + (batches.consumed if online else consumed),
+                              legacy_alignment=legacy)
+                save_checkpoint(model, optimizer, step, output_dir, progress=cursor,
+                                split=split, settings=settings, device=device,
+                                pending=batches.pending if online else None)
+                save_due = False
             if step >= target_steps:
                 break
         if isinstance(batches, OnlineExtractionBatches) and primary:
             print(f'online filter cumulative: {dict(batches.filter_stats)}', flush=True)
-        if step == epoch_start_step:
+        if step == epoch_start_step and not (train_sampler is not None and train_sampler.offset):
             raise RuntimeError('no accepted training batches this epoch; inspect online filter statistics/thresholds')
         epoch += 1
 
     barrier()
-    if primary and not args.smoke_test:
-        save_checkpoint(model, optimizer, step, Path(args.output))
     if args.smoke_test and world_size > 1:
         for parameter in model.parameters():
             reference = parameter.detach().clone()

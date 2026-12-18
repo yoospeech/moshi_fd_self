@@ -89,6 +89,7 @@ def parse_args() -> argparse.Namespace:
                         help="registered online dataset source; repeat to combine sources")
     parser.add_argument("--otospeech-root", help="extracted otoSpeech directory containing stereo FLAC files and optional JSON sidecars")
     parser.add_argument("--emiliaduplex-root", help="directory containing EmiliaDuplex Parquet files")
+    parser.add_argument("--emiliaduplex-language", help="keep only EmiliaDuplex rows with this language code")
     parser.add_argument("--emiliaduplex-use-turn-text", action="store_true",
                         help="force-align supervised assistant turns instead of transcribing audio")
     parser.add_argument('--online-extraction', action='store_true')
@@ -381,6 +382,7 @@ def run_training() -> None:
         "otospeech": OtoSpeechDataset,
         "behavior-sd": BehaviorSDDataset,
         "emiliaduplex": partial(EmiliaDuplexDataset, crop_seconds=args.crop_seconds,
+                                language=args.emiliaduplex_language,
                                 use_turn_text=args.emiliaduplex_use_turn_text),
     }
     if args.emiliaduplex_root:
@@ -402,8 +404,8 @@ def run_training() -> None:
             raise SystemExit(f"duplicate --dataset {spec!r}")
         sources.append(source)
     kinds = {kind for kind, _ in sources}
-    if args.emiliaduplex_use_turn_text and "emiliaduplex" not in kinds:
-        raise SystemExit("--emiliaduplex-use-turn-text requires EmiliaDuplex data")
+    if (args.emiliaduplex_use_turn_text or args.emiliaduplex_language) and "emiliaduplex" not in kinds:
+        raise SystemExit("EmiliaDuplex options require EmiliaDuplex data")
     if sources:
         if args.crop_seconds is not None and kinds != {"emiliaduplex"}:
             raise SystemExit("--crop-seconds requires EmiliaDuplex-only sources or a manifest")

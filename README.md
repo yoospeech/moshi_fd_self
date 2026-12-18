@@ -68,7 +68,7 @@ NO_TORCH_COMPILE=1 USE_HUB_KERNELS=NO CUDA_VISIBLE_DEVICES=0 \
 python infer_full_duplex.py \
   --checkpoint runs/resident_ddp_online/checkpoint_00001000.pt \
   --audio /datasets/dialogue/0001.wav \
-  --max-seconds 6 --tail-seconds 2 --device cuda --greedy \
+  --duration-seconds 8 --device cuda --greedy \
   --output outputs/sample.json
 ```
 

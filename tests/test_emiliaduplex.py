@@ -22,13 +22,17 @@ class EmiliaDuplexTest(unittest.TestCase):
                      audio={"bytes": audio.getvalue()},
                      turns=[dict(assistant_text="yes", supervised=True),
                             dict(assistant_text="no", supervised=False)])
-                for i, parent in enumerate(["a", "b", "a"])
+                for i, parent in enumerate(["a", None, "a"])
             ]
+            rows[1]["language"] = "zh"
             pq.write_table(pa.Table.from_pylist(rows), Path(root) / "test.parquet",
                            row_group_size=2)
             options = dict(text_padding_id=0, text_epad_id=1, min_duration=.5)
             dataset = EmiliaDuplexDataset(root, None, **options)
-            self.assertEqual([dataset.session_group(i) for i in range(3)], ["a", "b", "a"])
+            self.assertEqual([dataset.session_group(i) for i in range(3)], ["a", "1", "a"])
+            english = EmiliaDuplexDataset(root, None, language="en", **options)
+            self.assertEqual(len(english), 2)
+            self.assertEqual(english.rejected["language"], 1)
             sample = dataset[2]
             self.assertIsNone(sample["text"])
             self.assertEqual(len(sample["waveform"]), 24000)

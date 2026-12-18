@@ -16,7 +16,7 @@ CUDA_VISIBLE_DEVICES=0 NO_TORCH_COMPILE=1 USE_HUB_KERNELS=NO \
 python infer_full_duplex.py \
   --checkpoint runs/resident_ddp_online/checkpoint_00001000.pt \
   --audio /datasets/dialogue/0001.wav \
-  --user-channel 1 --max-seconds 6 --tail-seconds 2 \
+  --user-channel 1 --duration-seconds 8 \
   --device cuda --greedy \
   --output outputs/sample.json
 ```
@@ -35,8 +35,8 @@ in a SmolLM2 command.
 | Option | Meaning |
 | --- | --- |
 | `--user-channel` | Input channel; default 1 for stereo user audio |
-| `--max-seconds` | Truncate input for a short demo; omitted means full input |
-| `--tail-seconds` | Append silence so the response clock can continue; default 10 |
+| `--duration-seconds` | Total audio duration in seconds, defaulting to the input length |
+| `--repeat-penalty` | Subtract from previously seen word-start logits after the same word. Defaults to 0. The local launcher uses 3. |
 | `--greedy` | Argmax decoding; ignores temperature and top-k |
 | `--text-temperature`, `--text-top-k` | Text sampling; defaults 0.7 and 25 |
 | `--audio-temperature`, `--audio-top-k` | Codebook sampling; defaults 0.8 and 250 |
@@ -46,12 +46,15 @@ in a SmolLM2 command.
 
 For a mono user WAV, select `--user-channel 0`. Mono with the default channel
 also falls back to channel 0 with a warning. Input is resampled to Mimi's
-24kHz clock. The silence tail is appended after any requested truncation.
+24kHz clock. For a 14-second session, `--duration-seconds 14` supplies silence
+after a shorter file ends or truncates a longer file. This controls audio
+duration independently of processing speed.
 
 Without `--greedy`, text and audio are sampled independently using their
-configured temperatures/top-k. EOS latches text generation to PAD; audio
-generation continues for the fixed input-plus-tail duration. This reference
-CLI does not automatically detect the end of an assistant turn.
+configured temperatures/top-k. Text and audio generation continue through every
+input frame, including optional silence.
+PAD, EPAD and any sampled EOS do not stop generation. Only the final
+acoustic delay flush forces text to PAD.
 
 ### Repetition penalties (WAV CLI and microphone server)
 
@@ -83,8 +86,8 @@ penalties are a repository-specific experiment, not an upstream Moshi default.
 ## Output contract
 
 The stereo WAV contains generated assistant speech on channel 0 and the selected
-user waveform, including any tail, on channel 1. It is 24kHz and is trimmed or
-padded to the input-plus-tail length.
+user waveform, including any added silence, on channel 1. It is 24kHz and is trimmed or
+padded to the session length.
 
 | JSON field | Meaning |
 | --- | --- |
@@ -122,8 +125,7 @@ Moshi checkpoints and `LMGen` are not drop-in substitutes for this model.
 ## Limits to interpreting a sample
 
 The WAV CLI uses the Temporal KV cache by default; `--no-kv-cache` selects
-the full-prefix reference loop. It still encodes the selected user waveform
-in one call. The separate microphone server streams Mimi in 1920-sample frames.
+the full-prefix reference loop. Both the WAV CLI and microphone server stream Mimi frame by frame.
 
 ## Local microphone demo
 
@@ -166,6 +168,18 @@ python scripts/test_demo_server.py \
 This saves the generated waveform and reports wall time / generated duration
 (real-time factor). It does not test browser microphone permissions, physical
 audio playback, or subjective speech quality.
+
+The CLI reads the file into memory and processes one Mimi frame at a time
+(80 ms at 12.5 Hz). Each step encodes user audio and advances the Temporal
+model with its cache. Mimi decodes each assistant frame as soon as all its
+codebooks are available. The CLI prints words at EPAD boundaries during generation and
+writes the complete JSON and stereo WAV at the end.
+
+The initial token already precedes the first user frame in this model's
+training sequence, so the loop consumes each input frame once. It pads a
+partial final frame, flushes delayed codebooks and trims the WAV to the
+session length. The cache grows with the sequence. File inference does
+not guarantee real-time playback.
 
 Checkpoints must have compatible `text_context_mode`, codebook count, and
 delay pattern. Old five-stream/text-only checkpoints cannot be loaded as the

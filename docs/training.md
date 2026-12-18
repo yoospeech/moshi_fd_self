@@ -44,8 +44,8 @@ This starts a new run with all duration-eligible manifest rows and full-length r
 does not resume a previous checkpoint. A 100,000-microstep run is the launcher
 default, not a convergence recommendation or a completed benchmark.
 
-The launcher uses Depth dimension 128, four heads, two layers, and FFN 512.
-The raw training CLI defaults are larger: 1024, 16 heads, six layers, FFN 4096.
+The launcher uses Depth dimension 1024, 16 heads, four layers, FFN 4096 and a validation ratio of 0.001.
+The raw training CLI defaults are 1024, 16 heads, six layers, FFN 4096.
 Keep different architectures in separate output directories. LFM3-1.7B can be
 selected with `TRAIN_MODEL=models/LFM3-1.7B`; the launcher adds
 `--disable-lfm3-triton`. That larger resident setup has not been validated on
@@ -97,6 +97,7 @@ All variables below are accepted by `scripts/train_online.sh`:
 | `TRAIN_PYTHON`, `TRAIN_MODEL` | Override the launcher's machine-specific Python/model paths; set explicitly on another machine |
 | `TRAIN_MANIFEST` | `train_data/dailytalk.audio_paths.jsonl` |
 | `EMILIADUPLEX_ROOT` | If set, read EmiliaDuplex Parquet directly instead of `TRAIN_MANIFEST` |
+| `EMILIADUPLEX_LANGUAGE` | `en` when using `EMILIADUPLEX_ROOT`. Explicit `--dataset` sources use all languages unless filtered with `--emiliaduplex-language`. |
 | `TRAIN_OUTPUT` | `runs/resident_ddp_online` |
 | `CUDA_VISIBLE_DEVICES`, `NUM_GPUS` | Use visible GPUs; launcher defaults to one process per visible GPU and checks the requested count |
 | `EXTRACTION_BATCH_SIZE`, `TRAIN_BATCH_SIZE`, `GRAD_ACCUM` | `2`, `2`, `4` |

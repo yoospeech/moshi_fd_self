@@ -14,6 +14,20 @@ from full_duplex.dataset import OnlineAudioDataset
 
 
 class OnlineTests(unittest.TestCase):
+    def test_moshi_word_interleaver_keeps_audio_clock(self):
+        dataset = object.__new__(OnlineAudioDataset)
+        dataset.tokenizer = Mock()
+        dataset.tokenizer.encode.side_effect = lambda word, **_: {
+            'first': [1, 2, 3, 4], 'next': [5, 6]
+        }[word]
+        dataset.frame_rate = 12.5
+        dataset.text_padding_id, dataset.text_epad_id = 10, 11
+        tokens = dataset._moshi_text_stream(
+            [['first', [0.08, 0.4], 'ASSISTANT'],
+             ['next', [0.24, 0.48], 'ASSISTANT']], 6,
+        )
+        self.assertEqual(tokens.tolist(), [11, 1, 2, 5, 6, 10])
+
     def test_audio_path_only_and_channel_defaults(self):
         with tempfile.TemporaryDirectory() as root:
             manifest = Path(root) / 'input.jsonl'

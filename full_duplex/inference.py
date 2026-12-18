@@ -6,7 +6,11 @@ import argparse
 import gc
 import importlib
 import json
+import math
+import time
+from collections import deque
 from dataclasses import fields
+from itertools import chain, repeat
 from pathlib import Path
 
 import sphn
@@ -16,7 +20,6 @@ from transformers import AutoTokenizer
 from .model import FullDuplexConfig, MoshiFullDuplexModel
 from .sampling import add_repetition_args, repetition_kwargs, make_repetition_histories
 from moshi.models import loaders as moshi_loaders
-from moshi.models.lm_utils import _undelay_sequence
 
 
 def parse_args() -> argparse.Namespace:
@@ -26,7 +29,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", help="defaults to config.json beside checkpoint")
     parser.add_argument("--audio", required=True, help="stereo or mono user-audio input")
     parser.add_argument("--user-channel", type=int, default=1)
-    parser.add_argument('--max-seconds', type=float, help='limit input length for a short demo')
+    parser.add_argument(
+        "--duration-seconds", type=float,
+        help="total audio duration, trimming or padding with silence (default: input length)",
+    )
+    parser.add_argument("--max-seconds", type=float)
+    parser.add_argument("--tail-seconds", type=float, default=0.0)
     parser.add_argument("--model", help="override temporal_model in config")
     parser.add_argument(
         "--trust-remote-code",
@@ -41,8 +49,11 @@ def parse_args() -> argparse.Namespace:
         help="language-model device; auto uses CUDA when available (default: auto)",
     )
     parser.add_argument("--mimi-device")
-    parser.add_argument("--tail-seconds", type=float, default=10.0)
     parser.add_argument("--text-temperature", type=float, default=0.7)
+    parser.add_argument(
+        "--repeat-penalty", type=float, default=0.0,
+        help="logit deduction for repeated word starts after the same word (default: 0)",
+    )
     parser.add_argument("--text-top-k", type=int, default=25)
     parser.add_argument("--audio-temperature", type=float, default=0.8)
     parser.add_argument("--audio-top-k", type=int, default=250)
@@ -98,6 +109,17 @@ def sample_text(logits: torch.Tensor, *, temperature: float, top_k: int, greedy:
         sampled = torch.multinomial(torch.softmax(values, dim=-1), 1)
         return int(indices.gather(-1, sampled).item())
     return int(torch.multinomial(torch.softmax(scores, dim=-1), 1).item())
+
+
+def fit_duration(waveform: torch.Tensor, sample_rate: int, seconds: float | None) -> torch.Tensor:
+    if seconds is None:
+        return waveform
+    if not math.isfinite(seconds) or round(seconds * sample_rate) < 1:
+        raise ValueError("--duration-seconds must be finite and cover at least one sample")
+    samples = round(seconds * sample_rate)
+    if samples <= waveform.numel():
+        return waveform[:samples]
+    return torch.nn.functional.pad(waveform, (0, samples - waveform.numel()))
 
 
 def load_user_waveform(path: Path, channel: int, sample_rate: int) -> torch.Tensor:
@@ -203,20 +225,70 @@ def generate_assistant(
     audio_repetition_window: int = 16,
 ) -> tuple[list[int], torch.Tensor]:
     """Generate directly on Moshi's delayed V_s interleaving timeline."""
-    if user_audio_codes.shape[:2] != (1, config.num_codebooks):
+    if user_audio_codes.ndim != 3 or user_audio_codes.shape[:2] != (1, config.num_codebooks):
         raise ValueError(
             "user_audio_codes must have shape "
             f"[1, {config.num_codebooks}, frames]"
         )
+    if not user_audio_codes.shape[-1]:
+        raise ValueError("input audio is empty")
+    items = list(_generate_frames(
+        model, user_audio_codes.split(1, dim=-1), config,
+        text_temperature=text_temperature, text_top_k=text_top_k,
+        audio_temperature=audio_temperature, audio_top_k=audio_top_k,
+        greedy=greedy, use_cache=use_cache, text_eos_id=text_eos_id,
+        text_repetition_penalty=text_repetition_penalty,
+        text_repetition_window=text_repetition_window,
+        audio_repetition_penalty=audio_repetition_penalty,
+        audio_repetition_window=audio_repetition_window,
+    ))
+    return [token for token, _ in items], torch.cat([codes for _, codes in items], dim=-1)
+
+
+class WordHistory:
+    """Track EPAD-delimited words without penalizing silence or subword continuations."""
+
+    def __init__(self, config):
+        self.config = config
+        self.followers = {}
+        self.previous = ()
+        self.current = []
+
+    def observe(self, token):
+        if token == self.config.text_epad_id:
+            if self.current:
+                self.previous = tuple(self.current)
+                self.current.clear()
+        elif token != self.config.text_padding_id:
+            if self.previous and not self.current:
+                self.followers.setdefault(self.previous, set()).add(token)
+            self.current.append(token)
+
+    def adjust(self, logits, penalty):
+        starts = self.followers.get(self.previous)
+        if self.current or not starts:
+            return logits
+        scores = logits.clone()
+        scores[sorted(starts)] -= penalty
+        return scores
+
+
+def _generate_frames(
+    model, user_frames, config, *, text_temperature, text_top_k,
+    audio_temperature, audio_top_k, greedy, repeat_penalty=0.0,
+    use_cache=True, text_eos_id=None, text_repetition_penalty=1.0,
+    text_repetition_window=64, audio_repetition_penalty=1.0, audio_repetition_window=16,
+):
+    """Consume one user frame per step and yield aligned text and audio."""
     device = model.device
-    user_audio_codes = user_audio_codes.to(device)
-    frames = user_audio_codes.shape[-1]
-    delayed_steps = frames + max(config.audio_delays)
+    delay = max(config.audio_delays)
+    if not math.isfinite(repeat_penalty) or repeat_penalty < 0:
+        raise ValueError("--repeat-penalty must be finite and non-negative")
+    history = WordHistory(config) if repeat_penalty else None
+    users = deque(maxlen=delay + 1)
+    pending = deque(maxlen=delay + 1)
     pattern = model._get_initial_token()
-    generated_text: list[int] = []
-    delayed_assistant: list[torch.Tensor] = []
-    text_finished = False
-    cache_state = {} if use_cache else None
+    cache = {} if use_cache else None
     text_history, audio_histories = make_repetition_histories(
         model, config, text_eos_id,
         text_repetition_penalty=text_repetition_penalty,
@@ -224,27 +296,32 @@ def generate_assistant(
         audio_repetition_penalty=audio_repetition_penalty,
         audio_repetition_window=audio_repetition_window,
     )
+    frames = 0
 
-    for step in range(delayed_steps):
-        if use_cache:
-            temporal, text_logits = model.forward_text(pattern[:, :, -1:], cache_state=cache_state)
-        else:
-            temporal, text_logits = model.forward_text(pattern)
-        if text_finished or step >= frames:
+    for step, codes in enumerate(chain(user_frames, repeat(None, delay))):
+        if codes is not None:
+            frames += 1
+            codes = codes.to(device)
+        elif not frames:
+            return
+        users.append(codes)
+        temporal, text_logits = model.forward_text(pattern, cache_state=cache)
+        if codes is None:  # Flush delayed audio without starting another text frame.
             text_token = config.text_padding_id
         else:
+            logits = text_history.apply(text_logits[0, 0, -1])
+            if history is not None:
+                logits = history.adjust(logits, repeat_penalty)
             text_token = sample_text(
-                text_history.apply(text_logits[0, 0, -1]),
+                logits,
                 temperature=text_temperature,
                 top_k=text_top_k,
                 greedy=greedy,
             )
-        if step < frames:
-            generated_text.append(text_token)
+
+            if history is not None:
+                history.observe(text_token)
             text_history.append(text_token)
-        text_finished = text_finished or (
-            text_eos_id is not None and text_token == text_eos_id
-        )
 
         # Generate assistant codebooks in Depth order within the delayed V_s
         # frame. Acoustic q>0 here represents raw frame (s - delay[q]).
@@ -287,7 +364,7 @@ def generate_assistant(
         assistant_frame = torch.tensor(
             assistant_tokens, dtype=torch.long, device=device
         ).view(1, config.num_codebooks, 1)
-        delayed_assistant.append(assistant_frame)
+        pending.append((text_token, assistant_frame))
 
         frame = torch.full(
             (1, model.num_codebooks, 1),
@@ -297,33 +374,75 @@ def generate_assistant(
         )
         frame[:, 0, 0] = text_token
         frame[:, model.audio_offset : model.user_audio_offset] = assistant_frame
-        for codebook, delay in enumerate(config.audio_delays):
-            source = step - delay
+        for codebook, offset in enumerate(config.audio_delays):
+            source = step - offset
             user_index = model.user_audio_offset + codebook
             if 0 <= source < frames:
-                frame[:, user_index, 0] = user_audio_codes[:, codebook, source]
+                frame[:, user_index, 0] = users[-1 - offset][:, codebook, 0]
             elif source < 0:
                 frame[:, user_index, 0] = model.initial_token_id
-        pattern = torch.cat([pattern, frame], dim=-1)
+        pattern = frame if use_cache else torch.cat([pattern, frame], dim=-1)
+        if step >= delay:
+            # Raw frame t takes codebook q from delayed step t + delay[q].
+            yield pending[0][0], torch.cat([
+                pending[offset][1][:, q:q + 1]
+                for q, offset in enumerate(config.audio_delays)
+            ], dim=1)
 
-        if (
-            step == 0
-            or (step + 1) % 25 == 0
-            or step + 1 == delayed_steps
-        ):
-            print(
-                f"generated delayed frame {step + 1}/{delayed_steps}",
-                flush=True,
-            )
 
-    assistant_delayed = torch.cat(delayed_assistant, dim=-1)
-    assistant_codes, assistant_mask = _undelay_sequence(
-        config.audio_delays, assistant_delayed, fill_value=0
-    )
-    assistant_codes = assistant_codes[:, :, :frames]
-    if not assistant_mask[:, :, :frames].all():
-        raise RuntimeError("assistant delayed stream did not cover the user timeline")
-    return generated_text, assistant_codes
+class Transcript:
+    """Decode complete subword groups at EPAD boundaries for both CLI and JSON."""
+
+    def __init__(self, tokenizer, config):
+        self.tokenizer = tokenizer
+        self.config = config
+        self.pending = []
+        self.started = False
+
+    def push(self, token):
+        if token == self.config.text_epad_id:
+            return self.flush()
+        if token != self.config.text_padding_id and 0 <= token < len(self.tokenizer):
+            self.pending.append(token)
+        return ""
+
+    def flush(self):
+        if not self.pending:
+            return ""
+        word = self.tokenizer.decode(self.pending, skip_special_tokens=False).strip()
+        self.pending.clear()
+        if not word:
+            return ""
+        space = self.started and word[0] not in ".,!?;:%)]}’'"
+        self.started = True
+        return (" " if space else "") + word
+
+
+@torch.inference_mode()
+def run_stream(model, mimi, waveform, mimi_device, config, tokenizer, **sampling):
+    if not waveform.numel():
+        raise ValueError("input audio is empty")
+
+    def encode_frames():
+        for chunk in waveform.split(mimi.frame_size):
+            if chunk.numel() < mimi.frame_size:
+                chunk = torch.nn.functional.pad(chunk, (0, mimi.frame_size - chunk.numel()))
+            yield mimi.encode(chunk[None, None].to(mimi_device))
+
+    transcript = Transcript(tokenizer, config)
+    tokens, chunks = [], []
+    start = time.perf_counter()
+    with mimi.streaming(batch_size=1):
+        for token, codes in _generate_frames(model, encode_frames(), config, **sampling):
+            chunks.append(mimi.decode(codes.to(mimi_device)).cpu())
+            tokens.append(token)
+            piece = transcript.push(token)
+            if piece:
+                print(piece, end="", flush=True)
+    print(transcript.flush(), end="", flush=True)
+    elapsed = time.perf_counter() - start
+    print(f"\n{len(tokens)} frames in {elapsed:.2f}s ({1000 * elapsed / len(tokens):.2f} ms/frame)")
+    return tokens, torch.cat(chunks, dim=-1)
 
 
 def render_tokens(
@@ -334,18 +453,20 @@ def render_tokens(
         config.text_epad_id: "EPAD",
     }
     events: list[dict[str, object]] = []
-    lexical: list[int] = []
+    transcript = Transcript(tokenizer, config)
+    pieces = []
 
     for frame, token_id in enumerate(token_ids):
         if token_id in special:
             label = special[token_id]
         elif 0 <= token_id < len(tokenizer):
             label = tokenizer.decode([token_id], skip_special_tokens=False)
-            lexical.append(token_id)
         else:
             label = f"UNKNOWN_{token_id}"
+        pieces.append(transcript.push(token_id))
         events.append({"frame": frame, "time": frame / config.frame_rate, "id": token_id, "token": label})
-    return tokenizer.decode(lexical, skip_special_tokens=False), events
+    pieces.append(transcript.flush())
+    return "".join(pieces), events
 
 
 def load_runtime(args):
@@ -409,18 +530,18 @@ def main() -> None:
     mimi_device = next(mimi.parameters()).device
 
     waveform = load_user_waveform(Path(args.audio), args.user_channel, mimi.sample_rate)
+    if args.duration_seconds is not None and (args.max_seconds is not None or args.tail_seconds):
+        raise ValueError("use --duration-seconds separately from --max-seconds and --tail-seconds")
     if args.max_seconds is not None:
         if args.max_seconds <= 0:
-            raise ValueError('--max-seconds must be positive')
+            raise ValueError("--max-seconds must be positive")
         waveform = waveform[:round(args.max_seconds * mimi.sample_rate)]
-    tail_samples = max(0, round(args.tail_seconds * mimi.sample_rate))
-    if tail_samples:
-        waveform = torch.cat([waveform, torch.zeros(tail_samples)])
-    audio_codes = mimi.encode(waveform[None, None].to(mimi_device))
-    assistant_text_token_ids, assistant_codes = generate_assistant(
-        model,
-        audio_codes,
-        config,
+    if args.tail_seconds:
+        waveform = torch.nn.functional.pad(waveform, (0, max(0, round(args.tail_seconds * mimi.sample_rate))))
+    waveform = fit_duration(waveform, mimi.sample_rate, args.duration_seconds)
+    assistant_text_token_ids, assistant_waveform = run_stream(
+        model, mimi, waveform, mimi_device, config, tokenizer,
+        repeat_penalty=args.repeat_penalty,
         text_temperature=args.text_temperature,
         text_top_k=args.text_top_k,
         audio_temperature=args.audio_temperature,
@@ -430,7 +551,6 @@ def main() -> None:
         use_cache=args.kv_cache,
         **penalties,
     )
-    assistant_waveform = mimi.decode(assistant_codes.to(mimi_device))
     assistant_text, assistant_text_events = render_tokens(
         assistant_text_token_ids, tokenizer, config
     )
@@ -448,6 +568,7 @@ def main() -> None:
         "delay_pattern": config.delays,
         "decoding": {
             "greedy": args.greedy,
+            "repeat_penalty": args.repeat_penalty,
             "temperature": args.text_temperature,
             "top_k": args.text_top_k,
             "audio_temperature": args.audio_temperature,

@@ -7,7 +7,8 @@ train_model="${TRAIN_MODEL:-/home/speech/Documents/workspace/moshi_fd_self/model
 train_manifest="${TRAIN_MANIFEST:-train_data/dailytalk.audio_paths.jsonl}"
 train_data_args=(--manifest "$train_manifest")
 if [[ -n "${EMILIADUPLEX_ROOT:-}" ]]; then
-  train_data_args=(--emiliaduplex-root "$EMILIADUPLEX_ROOT")
+  train_data_args=(--emiliaduplex-root "$EMILIADUPLEX_ROOT"
+                   --emiliaduplex-language "${EMILIADUPLEX_LANGUAGE:-en}")
 fi
 for train_arg in "$@"; do
   case "$train_arg" in
@@ -47,13 +48,13 @@ mkdir -p "$train_output"
   --batch-size "${TRAIN_BATCH_SIZE:-2}" --grad-accum "${GRAD_ACCUM:-4}" \
   --text-only-fraction "${TEXT_ONLY_FRACTION:-0.5}" --gradient-checkpointing \
   --mimi-chunk-seconds 1 \
-  --depformer-dim 128 --depformer-heads 4 --depformer-layers 2 \
-  --depformer-ffn-dim 512 --num-codebooks 4 \
+  --depformer-dim 1024 --depformer-heads 16 --depformer-layers 4 \
+  --depformer-ffn-dim 4096 --num-codebooks 4 \
   --audio-loss-weight 0.1 --text-loss-weight 1 --semantic-loss-weight 100 \
   --text-padding-weight 0.5 --learning-rate 2e-4 --temporal-learning-rate 2e-5 \
   --optimizer "${OPTIMIZER:-adamw}" \
   --steps "${TRAIN_STEPS:-100000}" --num-workers "${NUM_WORKERS:-0}" \
   --min-duration "${MIN_DURATION:-5}" --max-duration "${MAX_DURATION:-200}" \
-  --valid-ratio 0.05 --valid-every 500 --valid-batches 4 \
+  --valid-ratio 0.001 --valid-every 500 --valid-batches 4 \
   --log-every 1 --save-every "${SAVE_EVERY:-1000}" --output "$train_output" "$@" \
   2>&1 | tee -a "$train_output/train.log"

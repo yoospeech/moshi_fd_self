@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -120,12 +121,39 @@ class AlignedAudioDataset(Dataset[dict[str, Any]]):
     def prepare_aligned_sample(self, item, alignments):
         """Raw dataset contract -> accepted training item (or rejection reason)."""
         duration = item['waveform'].numel()/self.sample_rate
-        reason, tokens = self.filter_alignments(alignments, duration)
+        reason = self.alignment_filter.rejection_reason(alignments, duration)
         if reason:
             return reason, None
         frames = max(1, math.ceil(duration*self.frame_rate))
+        tokens = self._moshi_text_stream(alignments, frames)
         return None, {**item, 'assistant_text_tokens':tokens,
                       'audio_frame_length':frames, 'assistant_text_frame_length':tokens.numel()}
+
+    def _moshi_text_stream(self, alignments: list[Any], frame_length: int) -> torch.Tensor:
+        """Match moshi-finetune's default fixed-clock word interleaver."""
+        tokens = [self.text_padding_id] * frame_length
+        pending: deque[int] = deque()
+        last_word_end = -1
+        words = [
+            (self.tokenizer.encode(str(word).strip(), add_special_tokens=False),
+             float(times[0]), float(times[1]))
+            for word, times, _speaker in sorted(alignments, key=lambda item: float(item[1][0]))
+            if float(times[0]) < float(times[1])
+        ]
+        index = 0
+        for frame in range(frame_length):
+            while index < len(words) and words[index][1] * self.frame_rate < frame + 1:
+                pieces, _start, end = words[index]
+                pending = deque(pieces)  # New word replaces unfinished previous word.
+                last_word_end = int(end * self.frame_rate)
+                index += 1
+            if pending:
+                if frame > 0 and tokens[frame - 1] == self.text_padding_id:
+                    tokens[frame - 1] = self.text_epad_id
+                tokens[frame] = pending.popleft()
+            elif frame <= last_word_end:
+                tokens[frame] = self.text_padding_id
+        return torch.tensor(tokens, dtype=torch.long)
 
     def _aligned_text_stream(
         self, alignments: list[Any], frame_length: int, *, shift_collisions: bool = False

@@ -19,7 +19,7 @@ class EmiliaDuplexDataset(AlignedAudioDataset):
     """
 
     def __init__(self, root, tokenizer, *, text_padding_id, text_epad_id,
-                 limit=None, crop_seconds=None, use_turn_text=False, **filter_options):
+                 limit=None, crop_seconds=None, use_turn_text=False, language=None, **filter_options):
         import pyarrow.parquet as pq
 
         self.alignment_filter = AlignmentFilter(**filter_options)
@@ -40,25 +40,34 @@ class EmiliaDuplexDataset(AlignedAudioDataset):
             raise ValueError(f"no Parquet files under {self.root}")
         self.crop_seconds = crop_seconds
         self.use_turn_text = use_turn_text
+        self.language = language
         self.entries = []
         self.original_size = 0
-        self.rejected = {"duration": 0, "invalid_metadata": 0}
+        self.rejected = {"duration": 0, "invalid_metadata": 0, "language": 0}
         self.filtered_hours = 0.0
         for file in self.files:
             parquet = pq.ParquetFile(file)
             if not {"audio", "sample_rate_hz", "duration_samples", "session_id", "language"} <= set(parquet.schema_arrow.names):
                 raise ValueError(f"{file}: missing required EmiliaDuplex columns")
-            session_column = ("parent_session_id" if "parent_session_id" in parquet.schema_arrow.names
-                              else "session_id")
+            columns = ["duration_samples", "sample_rate_hz", "language", "session_id"]
+            if "parent_session_id" in parquet.schema_arrow.names:
+                columns.append("parent_session_id")
             for group in range(parquet.num_row_groups):
-                metadata = parquet.read_row_group(
-                    group, columns=["duration_samples", "sample_rate_hz", session_column]
-                )
-                sessions = metadata[session_column].to_pylist()
+                metadata = parquet.read_row_group(group, columns=columns)
+                sessions = metadata["session_id"].to_pylist()
+                if "parent_session_id" in columns:
+                    parents = metadata["parent_session_id"].to_pylist()
+                    sessions = [parent or session for parent, session in zip(parents, sessions, strict=True)]
                 durations = metadata["duration_samples"].to_pylist()
                 rates = metadata["sample_rate_hz"].to_pylist()
-                for offset, (samples, rate) in enumerate(zip(durations, rates, strict=True)):
+                languages = metadata["language"].to_pylist()
+                for offset, (samples, rate, row_language) in enumerate(
+                    zip(durations, rates, languages, strict=True)
+                ):
                     self.original_size += 1
+                    if language is not None and row_language != language:
+                        self.rejected["language"] += 1
+                        continue
                     if not sessions[offset] or not samples or not rate or samples <= 0 or rate <= 0:
                         self.rejected["invalid_metadata"] += 1
                         continue

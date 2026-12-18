@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 from torch import nn
-from transformers import AutoConfig, AutoModel
+from transformers import AutoConfig, AutoModelForCausalLM
 
 
 _MOSHI_SOURCE = Path(__file__).resolve().parent.parent / "thirdparty" / "moshi" / "moshi"
@@ -42,6 +42,8 @@ class FullDuplexConfig:
     text_padding_weight: float = 0.5
     text_padding_id: int = 49152
     text_epad_id: int = 49153
+    text_mask_probability: float = 0.0
+    text_mask_excluded_ids: list[int] | None = None
 
     @property
     def text_delay_steps(self) -> int:
@@ -87,6 +89,8 @@ class MoshiFullDuplexModel(LMModel):
     ) -> None:
         if config.text_context_mode != "moshi":
             raise ValueError("This model requires Moshi-style text context")
+        if not 0.0 <= config.text_mask_probability <= 1.0:
+            raise ValueError('text_mask_probability must be between 0 and 1')
         if config.assistant_text_delay_steps != 0:
             raise ValueError(
                 "assistant_text_delay_steps must be 0 for assistant inner-monologue"
@@ -125,13 +129,16 @@ class MoshiFullDuplexModel(LMModel):
             device=device,
             dtype=dtype,
         )
-        self.transformer = AutoModel.from_pretrained(
+        pretrained_lm = AutoModelForCausalLM.from_pretrained(
             config.temporal_model,
-            torch_dtype=dtype,
+            dtype=dtype,
             trust_remote_code=config.trust_remote_code,
-        ).to(device=device)
+        )
+        # Retain only the backbone in the trainable architecture. Load on CPU
+        # first so an untied pretrained LM head need not occupy extra GPU RAM.
+        self.transformer = pretrained_lm.base_model.to(device=device)
         self.out_norm = nn.Identity()
-        self._seed_text_embeddings_from_temporal()
+        self._seed_text_from_pretrained(pretrained_lm)
 
     def _get_initial_token(self) -> torch.Tensor:
         device = self.device
@@ -149,18 +156,43 @@ class MoshiFullDuplexModel(LMModel):
         )
         return torch.cat([text, audio], dim=1)
 
-    def _seed_text_embeddings_from_temporal(self) -> None:
-        """Copy pretrained text embeddings while retaining DSM special rows."""
-        source = self.transformer.get_input_embeddings().weight
-        count = min(source.shape[0], self.text_emb.weight.shape[0])
+    def _seed_text_from_pretrained(self, pretrained_lm: nn.Module) -> None:
+        """Seed both text projections, preserving new PAD/EPAD/INIT rows."""
+        source_embedding = pretrained_lm.get_input_embeddings().weight
+        source_head = pretrained_lm.get_output_embeddings()
+        if source_head is None:
+            raise ValueError('the pretrained causal LM must expose output embeddings')
+        if source_head.weight.shape[1] != self.text_linear.weight.shape[1]:
+            raise ValueError('pretrained output head hidden size does not match the text head')
+        # Some checkpoints pad their vocabulary beyond the tokenizer length.
+        # Do not overwrite our special rows even if source weights have them.
+        lexical_limit = min(self.full_duplex_config.text_padding_id,
+                            self.full_duplex_config.text_epad_id)
+        embedding_rows = min(source_embedding.shape[0], self.text_emb.weight.shape[0], lexical_limit)
+        head_rows = min(source_head.weight.shape[0], self.text_linear.weight.shape[0], lexical_limit)
+        source_bias = getattr(source_head, 'bias', None)
+        if source_bias is not None and self.text_linear.bias is None:
+            self.text_linear.bias = nn.Parameter(self.text_linear.weight.new_zeros(self.text_linear.out_features))
         with torch.no_grad():
-            self.text_emb.weight[:count].copy_(source[:count].to(self.text_emb.weight))
+            self.text_emb.weight[:embedding_rows].copy_(
+                source_embedding[:embedding_rows].to(self.text_emb.weight),
+            )
+            self.text_linear.weight[:head_rows].copy_(
+                source_head.weight[:head_rows].to(self.text_linear.weight),
+            )
+            if self.text_linear.bias is not None:
+                self.text_linear.bias[:head_rows].zero_()
+                if source_bias is not None:
+                    self.text_linear.bias[:head_rows].copy_(source_bias[:head_rows].to(self.text_linear.bias))
 
     def forward_text(
         self,
         sequence: torch.Tensor,
         sum_condition: torch.Tensor | None = None,
         cross_attention_src: torch.Tensor | None = None,
+        *,
+        cache_state: dict | None = None,
+        text_input_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if cross_attention_src is not None:
             raise ValueError("Hugging Face temporal mode does not use Moshi cross-attention conditions")
@@ -170,6 +202,10 @@ class MoshiFullDuplexModel(LMModel):
             raise ValueError(f"expected {self.num_codebooks} streams, got {codebooks}")
 
         text_hidden = self.text_emb(sequence[:, 0])
+        if text_input_mask is not None:
+            if text_input_mask.shape != sequence[:, 0].shape or text_input_mask.dtype != torch.bool:
+                raise ValueError('text_input_mask must be boolean [batch, frames]')
+            text_hidden = text_hidden.masked_fill(text_input_mask.unsqueeze(-1), 0)
         audio_hidden = torch.zeros_like(text_hidden)
         for index, embedding in enumerate(self.emb):
             audio_hidden = audio_hidden + embedding(sequence[:, index + self.audio_offset])
@@ -179,12 +215,20 @@ class MoshiFullDuplexModel(LMModel):
         hidden = text_hidden + audio_hidden
         audio_mask = (sequence[:, self.audio_offset:] != self.zero_token_id).any(dim=1)
         attention_mask = audio_mask | (sequence[:, 0] != self.zero_token_id)
+        if cache_state is not None:
+            previous_mask = cache_state.get("attention_mask")
+            if previous_mask is not None:
+                attention_mask = torch.cat([previous_mask, attention_mask], dim=-1)
         output = self.transformer(
             inputs_embeds=hidden,
             attention_mask=attention_mask,
-            use_cache=False,
+            use_cache=cache_state is not None,
+            past_key_values=cache_state.get("past_key_values") if cache_state is not None else None,
             return_dict=True,
         )
+        if cache_state is not None:
+            cache_state["past_key_values"] = output.past_key_values
+            cache_state["attention_mask"] = attention_mask
         temporal_hidden = output.last_hidden_state
         text_logits = self.text_linear(temporal_hidden)
         return temporal_hidden, text_logits.unsqueeze(1)
@@ -234,7 +278,21 @@ class MoshiFullDuplexModel(LMModel):
         # s + acoustic_delay. Inference generates this same delayed timeline.
         delayed = _delay_sequence(self.delays, streams, initial)
         delayed = torch.cat([initial, delayed], dim=2)
-        temporal, text_logits = self.forward_text(delayed[:, :, :-1])
+        temporal_input = delayed[:, :, :-1]
+        probability = self.full_duplex_config.text_mask_probability
+        if self.training and probability > 0:
+            tokens = temporal_input[:, 0]
+            eligible = tokens >= 0
+            excluded = [self.full_duplex_config.text_padding_id,
+                        self.full_duplex_config.text_epad_id,
+                        self.text_initial_token_id,
+                        *(self.full_duplex_config.text_mask_excluded_ids or [])]
+            for token_id in excluded:
+                eligible &= tokens != token_id
+            mask = eligible & (torch.rand(tokens.shape, device=tokens.device) < probability)
+            temporal, text_logits = self.forward_text(temporal_input, text_input_mask=mask)
+        else:
+            temporal, text_logits = self.forward_text(temporal_input)
         text_logits, text_mask = _undelay_sequence(
             self.delays[: self.num_text_streams], text_logits, fill_value=float("nan")
         )

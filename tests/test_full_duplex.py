@@ -1,5 +1,6 @@
 """Offline regression checks: python -m unittest discover -s tests -v."""
 
+from contextlib import nullcontext
 import tempfile
 import unittest
 import json
@@ -8,14 +9,15 @@ from unittest.mock import patch
 from pathlib import Path
 
 import torch
-from transformers import LlamaConfig, LlamaModel
+from transformers import LlamaConfig, LlamaForCausalLM
 
 from full_duplex.dataset import DailyTalkDataset, TextAlignmentCollision
 from full_duplex.model import (
     FullDuplexConfig, MoshiFullDuplexModel, masked_multistream_loss,
 )
 from full_duplex.inference import (
-    generate_assistant_text, generate_assistant, load_config,
+    generate_assistant_text, generate_assistant, load_config, run_stream, fit_duration,
+    render_tokens, WordHistory,
 )
 from full_duplex.train import acoustic_prompt_mask, resolve_model_source
 from moshi.models.lm_utils import _delay_sequence
@@ -67,6 +69,39 @@ class AlignmentTests(unittest.TestCase):
             ds._aligned_text_stream(user, 8)
 
 
+class TranscriptTests(unittest.TestCase):
+    def test_boundaries_and_subwords(self):
+        class Tokenizer(list):
+            def decode(self, ids, **kwargs):
+                return "".join(self[i] for i in ids)
+
+        cfg = SimpleNamespace(text_padding_id=5, text_epad_id=6, frame_rate=12.5)
+        ids = [6, 0, 5, 6, 1, 2, 6, 3, 6, 4]
+        text, events = render_tokens(ids, Tokenizer(["The", "s", "olar", " energy", "."]), cfg)
+        self.assertEqual(text, "The solar energy.")
+        self.assertEqual([event["id"] for event in events], ids)
+
+    def test_penalty_only_at_word_start(self):
+        history = WordHistory(SimpleNamespace(text_padding_id=5, text_epad_id=6))
+        for token in [0, 1, 6, 2, 6, 0, 1, 6, 5]:
+            history.observe(token)
+        logits = torch.zeros(7)
+        self.assertEqual(history.adjust(logits, 3).tolist(), [0, 0, -3, 0, 0, 0, 0])
+        history.observe(3)
+        self.assertEqual(history.adjust(logits, 3).tolist(), [0] * 7)
+
+
+class DurationTests(unittest.TestCase):
+    def test_session_length(self):
+        audio = torch.tensor([1., 2., 3.])
+        self.assertIs(fit_duration(audio, 2, None), audio)
+        self.assertEqual(fit_duration(audio, 2, 1).tolist(), [1., 2.])
+        self.assertEqual(fit_duration(audio, 2, 2.5).tolist(), [1., 2., 3., 0., 0.])
+        for invalid in (0, -1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                fit_duration(audio, 2, invalid)
+
+
 class ModelTests(unittest.TestCase):
     def test_moshi_interleaving_delay_for_both_audio_streams(self):
         cfg = FullDuplexConfig(num_codebooks=4, acoustic_delay_steps=1)
@@ -99,6 +134,11 @@ class ModelTests(unittest.TestCase):
             path.mkdir(parents=True)
             existing, repository = resolve_model_source(str(path), str(root))
             self.assertEqual(existing, path)
+            self.assertEqual(repository, "HuggingFaceTB/SmolLM2-135M")
+            for filename in ("config.json", "tokenizer.json", "model.safetensors"):
+                (path / filename).touch()
+            complete, repository = resolve_model_source(str(path), str(root))
+            self.assertEqual(complete, path)
             self.assertIsNone(repository)
 
     def test_inference_rejects_incompatible_delay_pattern(self):
@@ -124,7 +164,7 @@ class ModelTests(unittest.TestCase):
     def test_inference_training_parity_and_gradients(self):
         torch.manual_seed(7)
         with tempfile.TemporaryDirectory() as directory:
-            LlamaModel(LlamaConfig(
+            LlamaForCausalLM(LlamaConfig(
                 vocab_size=32, hidden_size=16, intermediate_size=32,
                 num_hidden_layers=1, num_attention_heads=2,
                 num_key_value_heads=2,
@@ -173,6 +213,83 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(len(generated_text), 3)
             self.assertEqual(generated_audio.shape, (1, 4, 3))
             self.assertTrue((generated_audio >= 0).all())
+            cached_text, cached_audio = generate_assistant(
+                model, audio[:, :, :3], cfg,
+                text_temperature=0, text_top_k=0,
+                audio_temperature=0, audio_top_k=0, greedy=True,
+                use_cache=True,
+            )
+            self.assertEqual(cached_text, generated_text)
+            torch.testing.assert_close(cached_audio, generated_audio)
+            from full_duplex.streaming import StreamingGenerator
+            streaming = StreamingGenerator(model)
+            emitted = [streaming.step(audio[:, :, t:t + 1]) for t in range(3)]
+            emitted = [item for item in emitted if item is not None]
+            self.assertEqual([item[0] for item in emitted], generated_text[:2])
+            torch.testing.assert_close(torch.cat([item[1] for item in emitted], -1), generated_audio[:, :, :2])
+            penalties = dict(text_repetition_penalty=1.3, text_repetition_window=2,
+                             audio_repetition_penalty=1.4, audio_repetition_window=2)
+            penalized_text, penalized_audio = generate_assistant(
+                model, audio, cfg, text_temperature=0, text_top_k=0,
+                audio_temperature=0, audio_top_k=0, greedy=True,
+                use_cache=True, **penalties,
+            )
+            penalized_stream = StreamingGenerator(model, **penalties)
+            emitted = [penalized_stream.step(audio[:, :, t:t + 1]) for t in range(audio.shape[-1])]
+            emitted = [item for item in emitted if item is not None]
+            self.assertEqual([item[0] for item in emitted], penalized_text[:-1])
+            torch.testing.assert_close(torch.cat([item[1] for item in emitted], -1), penalized_audio[:, :, :-1])
+            # Check numerical equivalence, not just argmax equality.
+            probe = model._get_initial_token().expand(1, -1, 5).clone()
+            probe[:, 0] = torch.randint(0, cfg.text_card, (1, 5))
+            probe[:, 1:] = torch.randint(0, cfg.audio_card, (1, 8, 5))
+            cache = {}
+            with torch.inference_mode():
+                full_hidden, full_logits = model.forward_text(probe)
+                for index in range(5):
+                    hidden, logits = model.forward_text(
+                        probe[:, :, index:index + 1], cache_state=cache,
+                    )
+                    torch.testing.assert_close(hidden, full_hidden[:, index:index + 1], atol=1e-5, rtol=1e-5)
+                    torch.testing.assert_close(logits, full_logits[:, :, index:index + 1], atol=1e-5, rtol=1e-5)
+
+            calls = []
+
+            def encode(chunk):
+                calls.append("encode")
+                index = int(chunk[0, 0, 0])
+                return audio[:, :, index:index + 1]
+
+            def decode(codes):
+                calls.append("decode")
+                return codes
+
+            mimi = SimpleNamespace(
+                frame_size=2, streaming=lambda batch_size: nullcontext(),
+                encode=encode, decode=decode,
+            )
+            streamed_text, streamed_audio = run_stream(
+                model, mimi, torch.tensor([0, 0, 1, 1, 2]), "cpu", cfg, [],
+                text_temperature=0, text_top_k=0,
+                audio_temperature=0, audio_top_k=0, greedy=True,
+            )
+            self.assertEqual(calls, ["encode", "encode", "decode", "encode", "decode", "decode"])
+            self.assertEqual(streamed_text, generated_text)
+            torch.testing.assert_close(streamed_audio, generated_audio)
+            # Llama's EOS may occur midstream. Subsequent frames still sample text.
+            eos = model.transformer.config.eos_token_id
+            pieces = iter([eos, cfg.text_epad_id, 7])
+
+            def sample(logits, **kwargs):
+                return next(pieces) if logits.numel() == cfg.text_card else 0
+
+            with patch("full_duplex.inference.sample_text", side_effect=sample):
+                continued, _ = generate_assistant(
+                    model, audio[:, :, :3], cfg,
+                    text_temperature=0, text_top_k=0,
+                    audio_temperature=0, audio_top_k=0, greedy=True,
+                )
+            self.assertEqual(continued, [eos, cfg.text_epad_id, 7])
             # Replay generated raw streams through training: every greedy
             # prediction must match, including delay startup and flush frames.
             replay = torch.full((1, 9, 4), -1, dtype=torch.long)

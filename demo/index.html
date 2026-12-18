@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Full-duplex checkpoint demo</title>
+<style>
+body{font:17px system-ui;max-width:760px;margin:60px auto;padding:24px;background:#101824;color:#e7eef8}
+button{padding:12px 24px;margin-right:12px;font:inherit;border-radius:8px;border:0;cursor:pointer}
+pre{white-space:pre-wrap;background:#1c293a;padding:24px;min-height:120px}small{color:#a7bad0}
+fieldset{border:1px solid #43546b;border-radius:10px;margin:24px 0;padding:20px}
+.settings-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px}
+label{display:block}input[type=number]{box-sizing:border-box;width:100%;margin-top:6px;padding:9px;background:#101824;color:inherit;border:1px solid #657890;border-radius:6px;font:inherit}
+input:disabled{opacity:.6}.hint{font-size:14px;color:#a7bad0}
+</style>
+<h1>Full-duplex 음성 데모</h1>
+<p>마이크 → Mimi → 학습 체크포인트 → 음성·텍스트</p>
+<p><small>헤드폰을 사용하세요. 세션은 기본 60초이며 서버는 한 명만 접속할 수 있습니다.</small></p>
+<fieldset id="settings" disabled><legend>Settings · 생성 설정</legend>
+<div class="settings-grid">
+<label>Text repetition penalty<input id="text_repetition_penalty" type="number" min="1" max="10" step="0.01" value="1" required></label>
+<label>Text window (일반 토큰 수)<input id="text_repetition_window" type="number" min="1" max="4096" step="1" value="64" required></label>
+<label>Audio repetition penalty<input id="audio_repetition_penalty" type="number" min="1" max="10" step="0.01" value="1" required></label>
+<label>Audio window (코드북별 프레임)<input id="audio_repetition_window" type="number" min="1" max="4096" step="1" value="16" required></label>
+</div>
+<p><label><input id="greedy" type="checkbox" checked> Greedy decoding (해제하면 sampling)</label></p>
+<p class="hint">Penalty 1.0 = 끄기. 텍스트는 PAD·EPAD·EOS 제외, 오디오는 코드북별 적용.<br>오디오 penalty는 무음·지속음에도 영향을 줄 수 있습니다. 설정은 시작할 때 적용되며 연결 중에는 변경할 수 없습니다.</p>
+</fieldset>
+<button id="start" disabled>시작</button><button id="stop" disabled>종료</button>
+<p id="status">연결 전 · localhost 또는 HTTPS에서 마이크 사용 가능</p>
+<pre id="text"></pre>
+<script>
+const start=document.querySelector('#start'), stop=document.querySelector('#stop');
+const status=document.querySelector('#status'), text=document.querySelector('#text');
+const settings=document.querySelector('#settings');
+const settingKeys=['text_repetition_penalty','text_repetition_window','audio_repetition_penalty','audio_repetition_window'];
+async function loadSettings(){
+ try{
+  const response=await fetch('/settings');if(!response.ok)throw Error('설정 조회 실패');
+  const defaults=await response.json();
+  for(const key of settingKeys)document.getElementById(key).value=defaults[key];
+  document.getElementById('greedy').checked=defaults.greedy;
+  settings.disabled=false;start.disabled=false;
+ }catch(error){status.textContent=`설정을 불러올 수 없습니다. 서버를 업데이트하고 새로고침하세요. (${error.message})`;}
+}
+loadSettings();
+let socket,context,media,node,source,mute,playing=[],pending=[],nextTime=0,sent=0,received=0;
+async function cleanup(){
+  if(node){node.onaudioprocess=null;node.disconnect();node=null;}
+  source?.disconnect(); mute?.disconnect(); media?.getTracks().forEach(t=>t.stop());
+  playing.forEach(n=>{try{n.stop()}catch(e){}});playing=[];
+  if(socket){socket.onclose=null;socket.close();socket=null;}
+  if(context){await context.close();context=null;}
+  pending=[];start.disabled=false;stop.disabled=true;settings.disabled=false;
+}
+stop.onclick=async()=>{await cleanup();status.textContent='종료됨';};
+start.onclick=async()=>{
+ const params=new URLSearchParams();
+ for(const key of settingKeys){const input=document.getElementById(key);if(!input.reportValidity())return;params.set(key,input.value);}
+ params.set('greedy',document.getElementById('greedy').checked);
+ settings.disabled=true;
+ start.disabled=true;text.textContent='';sent=received=0;nextTime=0;
+ try{
+  if(!navigator.mediaDevices)throw Error('localhost 또는 HTTPS로 접속하세요.');
+  context=new AudioContext({sampleRate:24000});await context.resume();
+  if(context.sampleRate!==24000)throw Error('이 데모는 24kHz AudioContext 지원 브라우저가 필요합니다.');
+  media=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true}});
+  socket=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws?${params}`);socket.binaryType='arraybuffer';
+  socket.onclose=async()=>{status.textContent='연결 종료 · 다시 시작할 수 있습니다';await cleanup();};
+  socket.onerror=()=>{status.textContent='서버 연결 오류';};
+  socket.onmessage=async(event)=>{
+   if(typeof event.data==='string'){
+    const message=JSON.parse(event.data);
+    if(message.type==='error'){status.textContent=message.text;return;}
+    if(message.type==='text'){text.textContent=message.text;return;}
+    if(message.type!=='ready')return;
+    status.textContent=`checkpoint ${message.checkpoint_step} · Text penalty ${message.decoding.text_repetition_penalty} / Audio penalty ${message.decoding.audio_repetition_penalty} · ${message.decoding.greedy?'greedy':'sampling'}`;stop.disabled=false;
+    source=context.createMediaStreamSource(media);node=context.createScriptProcessor(2048,1,1);
+    mute=context.createGain();mute.gain.value=0;source.connect(node);node.connect(mute);mute.connect(context.destination);
+    node.onaudioprocess=e=>{
+     pending.push(...e.inputBuffer.getChannelData(0));
+     while(pending.length>=message.frame_size && socket?.readyState===WebSocket.OPEN){
+      if(sent-received>25){status.textContent='추론 지연이 2초를 넘었습니다. 세션을 종료합니다.';cleanup();return;}
+      socket.send(new Float32Array(pending.splice(0,message.frame_size)).buffer);sent++;
+     }
+    };return;
+   }
+   received++;const samples=new Float32Array(event.data);
+   const buffer=context.createBuffer(1,samples.length,24000);buffer.copyToChannel(samples,0);
+   const player=context.createBufferSource();player.buffer=buffer;player.connect(context.destination);
+   nextTime=Math.max(nextTime,context.currentTime+.08);player.start(nextTime);nextTime+=buffer.duration;
+   playing.push(player);player.onended=()=>{playing=playing.filter(p=>p!==player);player.disconnect();};
+  };
+ }catch(error){status.textContent=error.message;await cleanup();}
+};
+</script>
+</html>

@@ -22,7 +22,7 @@ class EmiliaDuplexDataset(DailyTalkDataset):
 
     def __init__(self, root, tokenizer, *, text_padding_id, text_epad_id,
                  min_duration=5.0, max_duration=200.0,
-                 limit=None, crop_seconds=None, use_turn_text=False):
+                 limit=None, crop_seconds=None, use_turn_text=False, language=None):
         if not 0 <= min_duration <= max_duration or not math.isfinite(max_duration):
             raise ValueError("invalid duration range")
         if limit is not None and limit < 1:
@@ -42,9 +42,10 @@ class EmiliaDuplexDataset(DailyTalkDataset):
             raise ValueError(f"no Parquet files under {self.root}")
         self.crop_seconds = crop_seconds
         self.use_turn_text = use_turn_text
+        self.language = language
         self.entries = []
         self.original_size = 0
-        self.rejected = {"duration": 0, "invalid_metadata": 0}
+        self.rejected = {"duration": 0, "invalid_metadata": 0, "language": 0}
         self.filtered_hours = 0.0
         for file in self.files:
             parquet = pq.ParquetFile(file)
@@ -52,12 +53,18 @@ class EmiliaDuplexDataset(DailyTalkDataset):
                 raise ValueError(f"{file}: missing required EmiliaDuplex columns")
             for group in range(parquet.num_row_groups):
                 metadata = parquet.read_row_group(
-                    group, columns=["duration_samples", "sample_rate_hz"]
+                    group, columns=["duration_samples", "sample_rate_hz", "language"]
                 )
                 durations = metadata["duration_samples"].to_pylist()
                 rates = metadata["sample_rate_hz"].to_pylist()
-                for offset, (samples, rate) in enumerate(zip(durations, rates, strict=True)):
+                languages = metadata["language"].to_pylist()
+                for offset, (samples, rate, row_language) in enumerate(
+                    zip(durations, rates, languages, strict=True)
+                ):
                     self.original_size += 1
+                    if language is not None and row_language != language:
+                        self.rejected["language"] += 1
+                        continue
                     if not samples or not rate or samples <= 0 or rate <= 0:
                         self.rejected["invalid_metadata"] += 1
                         continue

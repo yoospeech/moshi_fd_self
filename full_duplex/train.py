@@ -86,6 +86,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest")
     parser.add_argument("--emiliaduplex-root", help="directory containing EmiliaDuplex Parquet files")
+    parser.add_argument("--emiliaduplex-language", help="keep only EmiliaDuplex rows with this language code")
     parser.add_argument("--emiliaduplex-use-turn-text", action="store_true",
                         help="force-align supervised assistant turns instead of transcribing audio")
     parser.add_argument('--online-extraction', action='store_true')
@@ -533,6 +534,7 @@ def run_training() -> None:
                 max_duration=args.max_duration, limit=args.data_limit,
                 crop_seconds=args.crop_seconds,
                 use_turn_text=args.emiliaduplex_use_turn_text,
+                language=args.emiliaduplex_language,
             )
         elif args.manifest is None:
             raise SystemExit("--manifest or --emiliaduplex-root is required unless --smoke-test is used")

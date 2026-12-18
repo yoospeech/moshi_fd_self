@@ -20,6 +20,8 @@ Mono input is supported for inference, not for this paired training loader.
 
 `--emiliaduplex-root /home/ysw/Documents/DB/EmiliaDuplex/validation` reads the
 `qa/**/*.parquet` files directly. Install the updated `requirements.txt` first.
+Add `--emiliaduplex-language en` to retain English rows only. The resident
+training launcher applies this filter by default for EmiliaDuplex input.
 Use it with `--online-extraction`; no WAV export or JSONL manifest is needed.
 The loader scans duration metadata, then reads embedded stereo FLAC from the
 selected row group on demand. EmiliaDuplex channel 0 is the user and channel 1
@@ -90,10 +92,10 @@ Transcripts and word timing are regenerated on later epochs. Only model weights
 use the Hugging Face disk cache; there is no transcript cache in this path.
 Existing JSON sidecars and `user_hyp` fields are ignored.
 
-At 12.5Hz, consecutive word BPE pieces can collide. Online mode shifts lexical
-pieces to later free frames instead of dropping a sample. This can move text
-targets away from the original acoustic word start; inspect this behavior on
-fast speech and languages with many BPE pieces per word.
+At 12.5Hz, consecutive word BPE pieces can collide. Online mode follows the
+moshi-finetune default interleaver: a new word replaces any unfinished pieces
+from the previous word. Text stays within the recording's audio frame count.
+Inspect dropped pieces on fast speech and languages with many BPE pieces per word.
 
 ## Corpus checks before long training
 

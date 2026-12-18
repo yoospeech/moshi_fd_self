@@ -28,5 +28,5 @@ export PYTORCH_ALLOC_CONF=expandable_segments:True
 "$demo_python" infer_full_duplex.py \
   --checkpoint runs/online_ddp_smoke/checkpoint_00000004.pt \
   --audio /data/db/daily-talk-contiguous/data_stereo/0.wav \
-  --max-seconds 6 --tail-seconds 0 --device cuda --greedy "${demo_model_args[@]}" \
+  --duration-seconds 6 --device cuda --greedy "${demo_model_args[@]}" \
   --output outputs/online_smoke_demo.json

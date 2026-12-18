@@ -190,18 +190,7 @@ class MoshiFullDuplexModel(LMModel):
         if cross_attention_src is not None:
             raise ValueError("Hugging Face temporal mode does not use Moshi cross-attention conditions")
 
-        _, codebooks, _ = sequence.shape
-        if codebooks != self.num_codebooks:
-            raise ValueError(f"expected {self.num_codebooks} streams, got {codebooks}")
-
-        text_hidden = self.text_emb(sequence[:, 0])
-        audio_hidden = torch.zeros_like(text_hidden)
-        for index, embedding in enumerate(self.emb):
-            audio_hidden = audio_hidden + embedding(sequence[:, index + self.audio_offset])
-        if sum_condition is not None:
-            audio_hidden = audio_hidden + sum_condition.to(audio_hidden)
-
-        hidden = text_hidden + audio_hidden
+        hidden = self._embed_streams(sequence, sum_condition)
         audio_mask = (sequence[:, self.audio_offset:] != self.zero_token_id).any(dim=1)
         attention_mask = audio_mask | (sequence[:, 0] != self.zero_token_id)
         output = self.transformer(
@@ -213,6 +202,33 @@ class MoshiFullDuplexModel(LMModel):
         temporal_hidden = output.last_hidden_state
         text_logits = self.text_linear(temporal_hidden)
         return temporal_hidden, text_logits.unsqueeze(1)
+
+    def forward_text_step(self, frame: torch.Tensor, cache):
+        """Advance one unpadded inference frame, retaining Temporal state."""
+        output = self.transformer(
+            inputs_embeds=self._embed_streams(frame, None),
+            past_key_values=cache,
+            use_cache=True,
+            return_dict=True,
+        )
+        if output.past_key_values is None:
+            raise RuntimeError("Temporal model did not return a generation cache")
+        temporal = output.last_hidden_state
+        return temporal, self.text_linear(temporal).unsqueeze(1), output.past_key_values
+
+    def _embed_streams(self, sequence, sum_condition):
+        _, codebooks, _ = sequence.shape
+        if codebooks != self.num_codebooks:
+            raise ValueError(f"expected {self.num_codebooks} streams, got {codebooks}")
+
+        text_hidden = self.text_emb(sequence[:, 0])
+        audio_hidden = torch.zeros_like(text_hidden)
+        for index, embedding in enumerate(self.emb):
+            audio_hidden = audio_hidden + embedding(sequence[:, index + self.audio_offset])
+        if sum_condition is not None:
+            audio_hidden = audio_hidden + sum_condition.to(audio_hidden)
+
+        return text_hidden + audio_hidden
 
     def forward_assistant_audio_training(
         self, sequence: torch.Tensor, temporal_state: torch.Tensor,

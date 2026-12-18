@@ -90,9 +90,7 @@ class OnlineExtractionBatches:
                     frames = max(1, math.ceil(raw[i]['waveform'].numel() / 1920))
                     alignments = [[w['text'], w['timestamp'], 'ASSISTANT']
                                   for w in result['chunks'] if None not in w['timestamp']]
-                    tokens = self.dataset._aligned_text_stream(
-                        alignments, frames, shift_collisions=True,
-                    )
+                    tokens = self.dataset._moshi_text_stream(alignments, frames)
                     prepared[i] = {**raw[i], 'assistant_text_tokens': tokens,
                                    'audio_frame_length': frames,
                                    'assistant_text_frame_length': tokens.numel()}

@@ -99,6 +99,11 @@ class ModelTests(unittest.TestCase):
             path.mkdir(parents=True)
             existing, repository = resolve_model_source(str(path), str(root))
             self.assertEqual(existing, path)
+            self.assertEqual(repository, "HuggingFaceTB/SmolLM2-135M")
+            for filename in ("config.json", "tokenizer.json", "model.safetensors"):
+                (path / filename).touch()
+            complete, repository = resolve_model_source(str(path), str(root))
+            self.assertEqual(complete, path)
             self.assertIsNone(repository)
 
     def test_inference_rejects_incompatible_delay_pattern(self):

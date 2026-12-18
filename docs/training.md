@@ -36,7 +36,7 @@ TRAIN_MANIFEST=train_data/dailytalk.audio_paths.jsonl \
 TRAIN_OUTPUT=runs/resident_ddp_online \
 ALIGNMENT_MODEL=CohereLabs/cohere-transcribe-2.0-nano \
 OPTIMIZER=adamw8bit \
-EXTRACTION_BATCH_SIZE=2 TRAIN_BATCH_SIZE=1 GRAD_ACCUM=4 \
+EXTRACTION_BATCH_SIZE=2 TRAIN_BATCH_SIZE=2 GRAD_ACCUM=4 \
 bash scripts/train_online.sh
 ```
 
@@ -58,7 +58,7 @@ Three independent controls matter:
 | Control | Meaning | Resident launcher default |
 | --- | --- | --- |
 | `--extraction-batch-size` / `EXTRACTION_BATCH_SIZE` | Recordings accumulated for Cohere, per rank | 2 |
-| `--batch-size` / `TRAIN_BATCH_SIZE` | Examples in one forward/backward microbatch, per rank | 1 |
+| `--batch-size` / `TRAIN_BATCH_SIZE` | Examples in one forward/backward microbatch, per rank | 2 |
 | `--grad-accum` / `GRAD_ACCUM` | Microsteps per optimizer update | 4 |
 
 The extraction size must be a positive multiple of training batch size. An
@@ -96,15 +96,17 @@ All variables below are accepted by `scripts/train_online.sh`:
 | --- | --- |
 | `TRAIN_PYTHON`, `TRAIN_MODEL` | Override the launcher's machine-specific Python/model paths; set explicitly on another machine |
 | `TRAIN_MANIFEST` | `train_data/dailytalk.audio_paths.jsonl` |
+| `EMILIADUPLEX_ROOT` | If set, read EmiliaDuplex Parquet directly instead of `TRAIN_MANIFEST` |
 | `TRAIN_OUTPUT` | `runs/resident_ddp_online` |
-| `CUDA_VISIBLE_DEVICES`, `NUM_GPUS` | `0,1` and `2`; keep device/process counts consistent |
-| `EXTRACTION_BATCH_SIZE`, `TRAIN_BATCH_SIZE`, `GRAD_ACCUM` | `2`, `1`, `4` |
-| `TEXT_ONLY_FRACTION` | `0`; use batch ≥2 to enable text-only replay |
+| `CUDA_VISIBLE_DEVICES`, `NUM_GPUS` | Use visible GPUs; launcher defaults to one process per visible GPU and checks the requested count |
+| `EXTRACTION_BATCH_SIZE`, `TRAIN_BATCH_SIZE`, `GRAD_ACCUM` | `2`, `2`, `4` |
+| `NUM_WORKERS` | `0` by default; avoids forking DataLoader workers after CUDA model initialization |
+| `TEXT_ONLY_FRACTION` | `0.5` (set to 0 for batch size 1) |
 | `OPTIMIZER` | `adamw`; explicitly choose `adamw8bit` for the tested resident 8GB setup |
 | `ALIGNMENT_LANGUAGE` | `en`; individual rows may override it |
 | `ALIGNMENT_MODEL` | Launcher fallback: `CohereLabs/cohere-transcribe-2.0`; explicitly select Nano as above. The direct Python CLI defaults to Nano. |
 | `TRAIN_STEPS`, `SAVE_EVERY` | `100000`, `1000` microsteps |
-| `NUM_WORKERS`, `OMP_NUM_THREADS` | `2`, `4` |
+| `NUM_WORKERS`, `OMP_NUM_THREADS` | `0`, `4` |
 | `MIN_DURATION`, `MAX_DURATION` | `5`, `200` seconds; exclude files outside this inclusive range |
 
 The launcher also enables gradient checkpointing, roughly one-second Mimi

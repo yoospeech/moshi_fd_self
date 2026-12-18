@@ -55,18 +55,28 @@ def acoustic_prompt_mask(
 def resolve_model_source(model: str, download_root: str) -> tuple[Path, str | None]:
     """Return the local model path and an optional repository to download."""
     requested = Path(model)
+    basename = model.rstrip("/").rsplit("/", 1)[-1]
+    repository = MODEL_REPOSITORIES.get(basename)
+    if repository is not None and (requested.parent.name == "models" or "/" not in model):
+        local_path = requested if requested.parent.name == "models" else Path(download_root) / basename
+        complete = (
+            (local_path / "config.json").is_file()
+            and (local_path / "tokenizer.json").is_file()
+            and (
+                any(local_path.glob("*.safetensors"))
+                or any(local_path.glob("pytorch_model*.bin"))
+            )
+        )
+        return local_path, None if complete else repository
     if requested.exists():
         return requested, None
-    basename = model.rstrip("/").rsplit("/", 1)[-1]
     local_path = Path(download_root) / basename
     if local_path.exists():
         return local_path, None
     if requested.parent.name == "models" or "/" not in model:
-        repository = MODEL_REPOSITORIES.get(basename)
-        if repository is None:
-            raise FileNotFoundError(
-                f"unknown local model alias {model!r}; pass an existing path or a Hugging Face repo ID"
-            )
+        raise FileNotFoundError(
+            f"unknown local model alias {model!r}; pass an existing path or a Hugging Face repo ID"
+        )
     else:
         repository = model
     return local_path, repository
@@ -78,6 +88,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dataset", action="append", default=[], metavar="TYPE=PATH",
                         help="registered online dataset source; repeat to combine sources")
     parser.add_argument("--otospeech-root", help="extracted otoSpeech directory containing stereo FLAC files and optional JSON sidecars")
+    parser.add_argument("--emiliaduplex-root", help="directory containing EmiliaDuplex Parquet files")
+    parser.add_argument("--emiliaduplex-use-turn-text", action="store_true",
+                        help="force-align supervised assistant turns instead of transcribing audio")
     parser.add_argument('--online-extraction', action='store_true')
     parser.add_argument('--extraction-batch-size', type=int, default=8)
     parser.add_argument('--alignment-model', default=COHERE_REPOSITORY)
@@ -360,9 +373,20 @@ def main() -> None:
 
 def run_training() -> None:
     args = parse_args()
+    from functools import partial
+    from .emiliaduplex import EmiliaDuplexDataset
     from .behavior_sd import BehaviorSDDataset
     from .otospeech import OtoSpeechDataset
-    dataset_registry = {"otospeech": OtoSpeechDataset, "behavior-sd": BehaviorSDDataset}
+    dataset_registry = {
+        "otospeech": OtoSpeechDataset,
+        "behavior-sd": BehaviorSDDataset,
+        "emiliaduplex": partial(EmiliaDuplexDataset, crop_seconds=args.crop_seconds,
+                                use_turn_text=args.emiliaduplex_use_turn_text),
+    }
+    if args.emiliaduplex_root:
+        if args.dataset or args.otospeech_root:
+            raise SystemExit("use --dataset to combine multiple sources")
+        args.dataset = [f"emiliaduplex={args.emiliaduplex_root}"]
     if args.otospeech_root:
         if args.dataset:
             raise SystemExit("use either --dataset or --otospeech-root")
@@ -377,9 +401,14 @@ def run_training() -> None:
         if source in sources:
             raise SystemExit(f"duplicate --dataset {spec!r}")
         sources.append(source)
+    kinds = {kind for kind, _ in sources}
+    if args.emiliaduplex_use_turn_text and "emiliaduplex" not in kinds:
+        raise SystemExit("--emiliaduplex-use-turn-text requires EmiliaDuplex data")
     if sources:
-        if args.manifest or args.smoke_test or args.crop_seconds is not None:
-            raise SystemExit("--dataset is incompatible with --manifest, --smoke-test and --crop-seconds")
+        if args.crop_seconds is not None and kinds != {"emiliaduplex"}:
+            raise SystemExit("--crop-seconds requires EmiliaDuplex-only sources or a manifest")
+        if args.manifest or args.smoke_test:
+            raise SystemExit("--dataset is incompatible with --manifest or --smoke-test")
         args.online_extraction = True
     if not 0.0 <= args.text_only_fraction <= 1.0:
         raise ValueError("text-only-fraction must be between 0 and 1")

@@ -7,3 +7,5 @@ sphn>=0.2,<0.3
 tensorboard>=2.14
 numpy>=1.26,<2.3
 aiohttp>=3.10,<4
+pyarrow>=17,<24
+soundfile>=0.12,<1

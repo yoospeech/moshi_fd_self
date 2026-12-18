@@ -9,6 +9,7 @@ import pyarrow.parquet as pq
 import soundfile as sf
 
 from full_duplex.emiliaduplex import EmiliaDuplexDataset
+from full_duplex.datasets import detect_dataset
 
 
 class EmiliaDuplexTest(unittest.TestCase):
@@ -27,6 +28,7 @@ class EmiliaDuplexTest(unittest.TestCase):
             rows[1]["language"] = "zh"
             pq.write_table(pa.Table.from_pylist(rows), Path(root) / "test.parquet",
                            row_group_size=2)
+            self.assertEqual(detect_dataset(Path(root)), "emiliaduplex")
             options = dict(text_padding_id=0, text_epad_id=1, min_duration=.5)
             dataset = EmiliaDuplexDataset(root, None, **options)
             self.assertEqual([dataset.session_group(i) for i in range(3)], ["a", "1", "a"])

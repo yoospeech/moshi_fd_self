@@ -14,6 +14,32 @@ speaker separation or changes the response timing the model is learning.
 resampled to 16kHz. Durations and frame counts come from the loaded waveform.
 Mono input is supported for inference, not for this paired training loader.
 
+## Select online data by path
+
+Pass one homogeneous training folder per `--dataset`. For example,
+
+```bash
+bash scripts/train_online.sh --dataset /data/EmiliaDuplex/validation
+bash scripts/train_online.sh --dataset /data/behavior-sd/train --dataset /data/otospeech/train
+```
+
+Each adapter recognizes its own input. EmiliaDuplex reads Parquet, Behavior-SD
+reads FLAC with SODA sidecars, and otoSpeech reads extracted FLAC or uncompressed
+TAR shards. DailyTalk accepts a JSONL file, a folder with one JSONL, or prepared
+stereo WAVs. Raw mono utterances require pairing first. To override detection,
+pass `--dataset TYPE=PATH`. Run `python train_full_duplex.py --help` for names.
+
+All adapters supply synchronized 24 kHz waveforms to the same alignment,
+filtering, Mimi and training code. Each source needs a stable session key.
+The split groups by corpus and session across folders, including both otoSpeech
+formats. DailyTalk uses `session_id` when provided and the resolved audio path
+otherwise. Distinct files from the same conversation need a shared ID.
+
+To add a dataset, subclass `AlignedAudioDataset` with a unique
+`dataset_name="..."`, implement `matches(path)`, `session_group(index)` and
+the raw audio sample contract as in `behavior_sd.py`, then import the class
+in `full_duplex/datasets.py`. Keep format-specific options in the adapter.
+
 ## EmiliaDuplex Parquet input
 
 `--dataset emiliaduplex=/data/EmiliaDuplex/validation` reads the
@@ -113,10 +139,10 @@ you want those segments trained individually. Filtering is based on the file
 length before smoke cropping. `--data-limit` selects the first N candidate
 rows before this filter. Reported hours account for smoke cropping when used.
 
-Online mode still does not apply legacy word-rate, timestamp-coverage, or
-lexical-collision rejection filters.
+Online mode checks word counts, word rate and speech coverage after alignment.
+Overlapping subword pieces follow the fixed-clock policy described above.
 
-The online loader itself does not subdivide recordings. Prepare reasonably
+The JSONL loader does not subdivide recordings. Prepare reasonably
 bounded conversation segments using your existing data pipeline. Keep both
 channels on the same sample boundaries, retain response context, and avoid
 cutting through words. A single very long recording can exhaust memory even
@@ -126,10 +152,10 @@ Check channel identity, missing/corrupt files, clipping, silence-only channels,
 and transcription errors. ASR output is a pseudo-label, not a human reference.
 Evaluate timing and transcription quality on a small manually checked sample.
 
-The current trainer randomly splits rows into train and validation sets. It
+The legacy `--manifest` path randomly splits rows into train and validation sets. It
 does not enforce speaker, session, or source-dialogue separation. Prevent
 duplicate/adjacent segments of the same conversation from leaking across
-evaluation splits; grouped evaluation requires additional split handling.
+evaluation splits by using `--dataset` with session IDs.
 
 `--data-limit` and `--crop-seconds` are smoke controls, not corpus preparation.
 Cropping with a nonempty full-length `assistant_text` is rejected.

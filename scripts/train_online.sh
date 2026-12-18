@@ -4,6 +4,12 @@
 set -euo pipefail
 train_python="${TRAIN_PYTHON:-/data/util/anaconda3/envs/moshi_tiny/bin/python}"
 train_model="${TRAIN_MODEL:-/home/speech/Documents/workspace/moshi_fd_self/models/SmolLM2-135M}"
+if [[ -z "${TRAIN_PYTHON:-}" && ! -x "$train_python" ]]; then
+  train_python=python3
+fi
+if [[ -z "${TRAIN_MODEL:-}" && ! -d "$train_model" ]]; then
+  train_model=models/SmolLM2-135M
+fi
 train_manifest="${TRAIN_MANIFEST:-train_data/dailytalk.audio_paths.jsonl}"
 train_data_args=(--manifest "$train_manifest")
 if [[ -n "${EMILIADUPLEX_ROOT:-}" ]]; then

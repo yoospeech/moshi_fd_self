@@ -26,6 +26,39 @@ class AlignedAudioDataset(Dataset[dict[str, Any]]):
     run online on the training device.
     """
 
+    registry = {}
+    root_arg = None
+    session_namespace = None
+    supports_crop = False
+
+    @classmethod
+    def source_alias(cls, args):
+        return getattr(args, cls.root_arg) if cls.root_arg else None
+
+    def __init_subclass__(cls, *, dataset_name=None, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if dataset_name is not None:
+            if not dataset_name or dataset_name in AlignedAudioDataset.registry:
+                raise ValueError(f"invalid or duplicate dataset name: {dataset_name!r}")
+            AlignedAudioDataset.registry[dataset_name] = cls
+
+    @staticmethod
+    def matches(path):
+        """Opt in to path-only selection by recognizing the source format."""
+        return False
+
+    @staticmethod
+    def add_arguments(parser):
+        """Declare optional dataset-specific CLI flags."""
+
+    @staticmethod
+    def validate_arguments(args, selected):
+        """Reject invalid options before loading the model."""
+
+    @staticmethod
+    def dataset_options(args):
+        return {}
+
     def __init__(
         self,
         manifest: str | Path,
@@ -237,8 +270,28 @@ class AlignedAudioDataset(Dataset[dict[str, Any]]):
 DailyTalkDataset = AlignedAudioDataset  # Backward-compatible legacy import.
 
 
-class OnlineConversationDataset(AlignedAudioDataset):
+class OnlineConversationDataset(AlignedAudioDataset, dataset_name="dailytalk"):
     """Load stereo audio only; extraction runs in the parent training process."""
+
+    supports_crop = True
+
+    @staticmethod
+    def matches(path):
+        if path.is_file():
+            return path.suffix == ".jsonl"
+        if any(path.glob("*.jsonl")):
+            return True
+        wav = next(path.rglob("*.wav"), None)
+        if wav is None or wav.with_suffix(".flac").exists():
+            return False
+        import soundfile as sf
+        return sf.info(wav).channels == 2
+
+    def session_group(self, index):
+        entry = self.entries[index]
+        if entry.get("session_id") is not None:
+            return str(entry["session_id"])
+        return str((self.root / entry.get("audio_path", entry.get("path", ""))).resolve())
 
     def __init__(self, manifest, tokenizer, *, text_padding_id, text_epad_id,
                  limit=None, crop_seconds=None, min_duration=5.0, max_duration=200.0,
@@ -252,7 +305,13 @@ class OnlineConversationDataset(AlignedAudioDataset):
                 and 0 <= min_duration <= max_duration and max_duration > 0):
             raise ValueError('duration limits must satisfy 0 <= min-duration <= max-duration > 0')
         self.manifest = Path(manifest).resolve()
-        self.root = self.manifest.parent
+        if self.manifest.is_dir():
+            manifests = list(self.manifest.glob("*.jsonl"))
+            if len(manifests) > 1:
+                raise ValueError(f"{self.manifest}: specify one JSONL manifest")
+            if manifests:
+                self.manifest = manifests[0]
+        self.root = self.manifest if self.manifest.is_dir() else self.manifest.parent
         self.tokenizer = tokenizer
         self.text_padding_id = text_padding_id
         self.text_epad_id = text_epad_id
@@ -263,8 +322,11 @@ class OnlineConversationDataset(AlignedAudioDataset):
             min_duration, max_duration, min_words, min_words_per_second,
             max_words_per_second, min_speech_coverage, max_speech_coverage,
         )
-        with self.manifest.open(encoding='utf-8') as handle:
-            rows = [json.loads(line) for line in handle if line.strip()]
+        if self.manifest.is_dir():
+            rows = [{"audio_path": str(path)} for path in sorted(self.root.rglob("*.wav"))]
+        else:
+            with self.manifest.open(encoding='utf-8') as handle:
+                rows = [json.loads(line) for line in handle if line.strip()]
         self.original_size = len(rows)
         candidates = rows[:limit] if limit else rows
         paths = []
@@ -324,8 +386,10 @@ def make_audio_loader(dataset, *, batch_size, online=True, sampler=None,
                       shuffle=False, num_workers=0, pin_memory=False):
     """Common loader/collate construction for every dataset adapter."""
     from torch.utils.data import DataLoader
+    # Avoid inheriting active PyTorch/codec thread pools in worker processes.
     return DataLoader(dataset, batch_size=batch_size, sampler=sampler, shuffle=shuffle,
                       num_workers=num_workers, pin_memory=pin_memory,
+                      multiprocessing_context="spawn" if num_workers else None,
                       collate_fn=collate_raw_audio if online else collate_dailytalk)
 
 
@@ -356,3 +420,11 @@ def collate_dailytalk(batch: list[dict[str, Any]]) -> dict[str, Any]:
         ),
         "ids": [item["id"] for item in batch],
     }
+
+
+def __getattr__(name):
+    # The original to_server API exported the TAR adapter here.
+    if name == "OtoSpeechDataset":
+        from .otospeech_tar import OtoSpeechTarDataset
+        return OtoSpeechTarDataset
+    raise AttributeError(name)

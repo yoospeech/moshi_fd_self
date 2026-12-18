@@ -9,7 +9,24 @@ from .dataset import AlignedAudioDataset
 from .filtering import AlignmentFilter
 
 
-class OtoSpeechDataset(AlignedAudioDataset):
+class OtoSpeechDataset(AlignedAudioDataset, dataset_name="otospeech"):
+    root_arg = "otospeech_root"
+
+    @staticmethod
+    def add_arguments(parser):
+        parser.add_argument("--otospeech-root", help="extracted stereo FLAC directory")
+
+    @staticmethod
+    def matches(path):
+        audio = next(path.rglob("*.flac"), None)
+        if audio is None:
+            return False
+        sidecar = audio.with_suffix(".json")
+        if not sidecar.exists():
+            return True
+        metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+        return {"session_id", "language", "redacted_segments"} <= metadata.keys()
+
     def __init__(self, root, tokenizer, *, text_padding_id, text_epad_id,
                  limit=None, assistant_channel=0, **filter_options):
         import soundfile as sf

@@ -21,7 +21,8 @@ from .model import (
     MoshiFullDuplexModel,
     masked_multistream_loss,
 )
-from .dataset import AlignedAudioDataset, OnlineConversationDataset, make_audio_loader
+from .dataset import make_audio_loader
+from .datasets import add_dataset_arguments, build_datasets, resolve_sources, split_sessions
 from .alignment import COHERE_REPOSITORY, load_cohere, OnlineExtractionBatches
 from .optim import build_optimizer
 from .distributed import TrainingObjective, setup, barrier
@@ -84,14 +85,7 @@ def resolve_model_source(model: str, download_root: str) -> tuple[Path, str | No
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--manifest")
-    parser.add_argument("--dataset", action="append", default=[], metavar="TYPE=PATH",
-                        help="registered online dataset source; repeat to combine sources")
-    parser.add_argument("--otospeech-root", help="extracted otoSpeech directory containing stereo FLAC files and optional JSON sidecars")
-    parser.add_argument("--emiliaduplex-root", help="directory containing EmiliaDuplex Parquet files")
-    parser.add_argument("--emiliaduplex-language", help="keep only EmiliaDuplex rows with this language code")
-    parser.add_argument("--emiliaduplex-use-turn-text", action="store_true",
-                        help="force-align supervised assistant turns instead of transcribing audio")
+    add_dataset_arguments(parser)
     parser.add_argument('--online-extraction', action='store_true')
     parser.add_argument('--extraction-batch-size', type=int, default=8)
     parser.add_argument('--alignment-model', default=COHERE_REPOSITORY)
@@ -374,44 +368,7 @@ def main() -> None:
 
 def run_training() -> None:
     args = parse_args()
-    from functools import partial
-    from .emiliaduplex import EmiliaDuplexDataset
-    from .behavior_sd import BehaviorSDDataset
-    from .otospeech import OtoSpeechDataset
-    dataset_registry = {
-        "otospeech": OtoSpeechDataset,
-        "behavior-sd": BehaviorSDDataset,
-        "emiliaduplex": partial(EmiliaDuplexDataset, crop_seconds=args.crop_seconds,
-                                language=args.emiliaduplex_language,
-                                use_turn_text=args.emiliaduplex_use_turn_text),
-    }
-    if args.emiliaduplex_root:
-        if args.dataset or args.otospeech_root:
-            raise SystemExit("use --dataset to combine multiple sources")
-        args.dataset = [f"emiliaduplex={args.emiliaduplex_root}"]
-    if args.otospeech_root:
-        if args.dataset:
-            raise SystemExit("use either --dataset or --otospeech-root")
-        args.dataset = [f"otospeech={args.otospeech_root}"]
-    sources = []
-    for spec in args.dataset:
-        kind, _, path = spec.partition("=")
-        if kind not in dataset_registry or not path:
-            supported = ", ".join(dataset_registry)
-            raise SystemExit(f"invalid --dataset {spec!r}; expected TYPE=PATH with TYPE in {supported}")
-        source = (kind, Path(path).resolve())
-        if source in sources:
-            raise SystemExit(f"duplicate --dataset {spec!r}")
-        sources.append(source)
-    kinds = {kind for kind, _ in sources}
-    if (args.emiliaduplex_use_turn_text or args.emiliaduplex_language) and "emiliaduplex" not in kinds:
-        raise SystemExit("EmiliaDuplex options require EmiliaDuplex data")
-    if sources:
-        if args.crop_seconds is not None and kinds != {"emiliaduplex"}:
-            raise SystemExit("--crop-seconds requires EmiliaDuplex-only sources or a manifest")
-        if args.manifest or args.smoke_test:
-            raise SystemExit("--dataset is incompatible with --manifest or --smoke-test")
-        args.online_extraction = True
+    sources = resolve_sources(args)
     if not 0.0 <= args.text_only_fraction <= 1.0:
         raise ValueError("text-only-fraction must be between 0 and 1")
     if args.text_only_fraction > 0 and args.batch_size < 2:
@@ -570,40 +527,9 @@ def run_training() -> None:
     else:
         if args.manifest is None and not sources:
             raise SystemExit("--manifest or --dataset is required unless --smoke-test is used")
-        if args.online_extraction:
-            dataset_options = dict(text_padding_id=config.text_padding_id,
-                text_epad_id=config.text_epad_id, limit=args.data_limit,
-                min_duration=args.min_duration, max_duration=args.max_duration,
-                min_words=args.min_words, min_words_per_second=args.min_words_per_second,
-                max_words_per_second=args.max_words_per_second,
-                min_speech_coverage=args.min_speech_coverage,
-                max_speech_coverage=args.max_speech_coverage,
-            )
-            if sources:
-                adapters = [dataset_registry[kind](path, tokenizer, **dataset_options)
-                            for kind, path in sources]
-                dataset = adapters[0]
-            else:
-                dataset = OnlineConversationDataset(args.manifest, tokenizer,
-                                                    crop_seconds=args.crop_seconds,
-                                                    **dataset_options)
-        else:
-            dataset = AlignedAudioDataset(
-                args.manifest,
-                tokenizer,
-                sample_rate=24000,
-                frame_rate=config.frame_rate,
-                text_padding_id=config.text_padding_id,
-                text_epad_id=config.text_epad_id,
-                min_duration=args.min_duration,
-                max_duration=args.max_duration,
-                min_words=args.min_words,
-                min_words_per_second=args.min_words_per_second,
-                max_words_per_second=args.max_words_per_second,
-                min_speech_coverage=args.min_speech_coverage,
-                max_speech_coverage=args.max_speech_coverage,
-            )
-        for source_dataset in adapters if sources else [dataset]:
+        adapters = build_datasets(args, sources, tokenizer, config)
+        dataset = adapters[0]
+        for source_dataset in adapters:
             print(
                 f"dataset filter: original={source_dataset.original_size} kept={len(source_dataset)} "
                 f"hours={source_dataset.filtered_hours:.2f} rejected={source_dataset.rejected}"
@@ -613,21 +539,9 @@ def run_training() -> None:
         valid_size = max(1, round(len(dataset) * args.valid_ratio))
         train_size = len(dataset) - valid_size
         if sources:
-            from torch.utils.data import ConcatDataset, Subset
-            combined = ConcatDataset(adapters)
-            groups = [(kind, adapter.session_group(i))
-                      for (kind, _), adapter in zip(sources, adapters, strict=True)
-                      for i in range(len(adapter))]
-            sessions = sorted(set(groups))
-            if len(sessions) < 2:
-                raise ValueError("online dataset sources require at least two eligible sessions")
-            order = torch.randperm(len(sessions), generator=torch.Generator().manual_seed(args.seed))
-            count = min(len(sessions) - 1, max(1, round(len(sessions) * args.valid_ratio)))
-            held_out = {sessions[i] for i in order[:count].tolist()}
-            train_dataset = Subset(combined, [i for i, group in enumerate(groups)
-                                              if group not in held_out])
-            valid_dataset = Subset(combined, [i for i, group in enumerate(groups)
-                                              if group in held_out])
+            train_dataset, valid_dataset = split_sessions(
+                adapters, sources, args.valid_ratio, args.seed,
+            )
             train_size, valid_size = len(train_dataset), len(valid_dataset)
         else:
             if train_size < 1:

@@ -94,7 +94,7 @@ All variables below are accepted by `scripts/train_online.sh`:
 
 | Variable | Default / effect |
 | --- | --- |
-| `TRAIN_PYTHON`, `TRAIN_MODEL` | Override the launcher's machine-specific Python/model paths; set explicitly on another machine |
+| `TRAIN_PYTHON`, `TRAIN_MODEL` | Override the server paths. If absent, the launcher falls back to `python3` and `models/SmolLM2-135M` |
 | `TRAIN_MANIFEST` | `train_data/dailytalk.audio_paths.jsonl` |
 | `EMILIADUPLEX_ROOT` | If set, read EmiliaDuplex Parquet directly instead of `TRAIN_MANIFEST` |
 | `EMILIADUPLEX_LANGUAGE` | `en` when using `EMILIADUPLEX_ROOT`. Explicit `--dataset` sources use all languages unless filtered with `--emiliaduplex-language`. |

@@ -11,12 +11,44 @@ from .filtering import AlignmentFilter
 from .dataset import AlignedAudioDataset
 
 
-class EmiliaDuplexDataset(AlignedAudioDataset):
+class EmiliaDuplexDataset(AlignedAudioDataset, dataset_name="emiliaduplex"):
     """Return the same raw-audio fields as OnlineConversationDataset.
 
     Row groups are opened on demand in each DataLoader worker. Metadata alone is
     scanned at construction, so the embedded audio is never loaded all at once.
     """
+
+    root_arg = "emiliaduplex_root"
+    supports_crop = True
+
+    @staticmethod
+    def add_arguments(parser):
+        parser.add_argument("--emiliaduplex-root", help="EmiliaDuplex Parquet directory")
+        parser.add_argument("--emiliaduplex-language", help="keep rows with this language code")
+        parser.add_argument("--emiliaduplex-use-turn-text", action="store_true",
+                            help="force-align supervised assistant turns")
+
+    @staticmethod
+    def validate_arguments(args, selected):
+        if not selected and (args.emiliaduplex_use_turn_text or args.emiliaduplex_language):
+            raise SystemExit("EmiliaDuplex options require EmiliaDuplex data")
+        if args.emiliaduplex_use_turn_text and args.crop_seconds is not None:
+            raise SystemExit("--crop-seconds cannot be combined with --emiliaduplex-use-turn-text")
+
+    @staticmethod
+    def dataset_options(args):
+        return dict(language=args.emiliaduplex_language, use_turn_text=args.emiliaduplex_use_turn_text)
+
+    required_columns = {"audio", "sample_rate_hz", "duration_samples", "session_id", "language"}
+
+    @classmethod
+    def matches(cls, path):
+        file = next(path.rglob("*.parquet"), None)
+        if file is None:
+            return False
+        import pyarrow.parquet as pq
+
+        return cls.required_columns <= set(pq.read_schema(file).names)
 
     def __init__(self, root, tokenizer, *, text_padding_id, text_epad_id,
                  limit=None, crop_seconds=None, use_turn_text=False, language=None, **filter_options):
@@ -47,7 +79,7 @@ class EmiliaDuplexDataset(AlignedAudioDataset):
         self.filtered_hours = 0.0
         for file in self.files:
             parquet = pq.ParquetFile(file)
-            if not {"audio", "sample_rate_hz", "duration_samples", "session_id", "language"} <= set(parquet.schema_arrow.names):
+            if not self.required_columns <= set(parquet.schema_arrow.names):
                 raise ValueError(f"{file}: missing required EmiliaDuplex columns")
             columns = ["duration_samples", "sample_rate_hz", "language", "session_id"]
             if "parent_session_id" in parquet.schema_arrow.names:

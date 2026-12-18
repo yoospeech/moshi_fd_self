@@ -16,29 +16,13 @@ Reducing extraction batch does not directly shrink the training model's
 microbatch. Judge a memory test successful only after an optimizer update,
 not merely after loss/backward logs.
 
-## Measured footprint on the tested configuration
+## Memory checks for EmiliaDuplex
 
-Historical measurements with the larger Cohere Transcribe 2, not the current
-Nano default. Per rank, with Cohere BF16, Mimi FP32, and SmolLM2-135M plus the small
-128-dimensional Depth model:
-
-| Item | Measured footprint |
-| --- | --- |
-| Cohere Transcribe 2 parameters | 4.04 GiB |
-| Mimi parameters and buffers | 0.36 GiB |
-| Trainable model parameters | 0.39 GiB |
-| Ordinary AdamW moments from a saved run | 0.68 GiB |
-
-These sum to about 5.47GiB before gradients, DDP buckets, temporary tensors,
-CUDA context, and allocator reservations. They are not a total peak-memory
-estimate. Other processes were also using roughly 1GiB on GPU 1 during testing.
-Do not infer that every eight-gigabyte GPU can run every sample length.
-
-Ordinary AdamW failed while allocating its first optimizer state with both
-frozen models resident. A four-microstep resident run passed with 8-bit AdamW,
-but later full-data attempts also exhausted memory in Mimi encoding or
-backward. Nano is now the default to reduce the resident model footprint;
-the 4.04GiB value above must not be used as its memory estimate.
+The reference run places LFM3-1.7B, Cohere Transcribe 2 and Mimi on each
+training GPU. If it runs out of memory, start with the [short training
+run](training.md#short-training-run) and check the first optimizer update.
+Lower `--max-duration` to exclude longer clips or use smaller extraction and
+training batches. Keep the extraction batch a multiple of the training batch.
 
 ## 8-bit AdamW
 
@@ -46,8 +30,7 @@ the 4.04GiB value above must not be used as its memory estimate.
 python -m pip install -r requirements-8bit.txt
 ```
 
-Select `--optimizer adamw8bit`, or `OPTIMIZER=adamw8bit` with the resident
-launcher. It uses bitsandbytes on CUDA and quantizes optimizer states for
+Append `--optimizer adamw8bit` to the launch command. It uses bitsandbytes on CUDA and quantizes optimizer states for
 large tensors; it does not quantize model weights or activations. Small
 tensors retain FP32 states. The default CLI and launcher optimizer is still
 ordinary `adamw`; selection is explicit.
@@ -95,12 +78,10 @@ python -c 'import torch, torchaudio, transformers; print(torch.__version__, torc
 nvidia-smi
 ```
 
-The tested `moshi_tiny` environment used Python 3.14, PyTorch/TorchAudio 2.9.1,
-Transformers 5.27.1, and bitsandbytes 0.49.2. Transformers below 5.27 do not
-provide the Cohere interface used here; missing TorchAudio prevents word
-timestamp alignment. Install mutually compatible PyTorch/TorchAudio builds.
+Install the project requirements with mutually compatible PyTorch and
+TorchAudio builds. Cohere word timestamp extraction uses TorchAudio.
 
-On that Python 3.14 environment, disable compilation and optional Hub kernels:
+The EmiliaDuplex launcher uses these compatibility settings.
 
 ```bash
 export NO_TORCH_COMPILE=1
@@ -108,11 +89,9 @@ export NO_CUDA_GRAPH=1
 export USE_HUB_KERNELS=NO
 ```
 
-These settings are already in the launchers. The observed Triton RMSNorm
-backward failure mentioned `ast.Num`. For an LFM3 convolution kernel failure,
-add `--disable-lfm3-triton` to training/inference; the resident launcher selects
-it automatically for an LFM3 model name. This is a different switch from
-`USE_HUB_KERNELS` and is not valid for a SmolLM2 model.
+These settings are already in the launchers. For an LFM3 convolution kernel failure, add `--disable-lfm3-triton` to direct
+training or inference commands. The training launcher selects it automatically
+for an LFM3 model path.
 
 Mimi CUDA Graph capture is separate from `torch.compile`. A Nano run reached
 eight microsteps before failing with `cudaErrorStreamCaptureInvalidated` in
@@ -128,7 +107,7 @@ One torchrun worker must be created per visible GPU. Do not use
 ## Long recordings and apparent stalls
 
 Online duration filters run before splitting; see [data preparation](data.md).
-Use `--max-duration` (or launcher `MAX_DURATION`) to reject oversized input
+Use `--max-duration` to reject oversized input
 segments; this does not split or crop them.
 Cohere may create several internal chunks per recording, increasing the
 physical model batch beyond the recording count. Memory can therefore vary
@@ -154,6 +133,6 @@ python -m unittest discover -s tests -v
 
 These regression tests do not load large pretrained models. For actual
 resident extraction/optimizer verification, use the short command in
-[training](training.md#explicit-cli-and-short-validation-run). Keep that
+[training](training.md#short-training-run). Keep that
 execution check separate from text accuracy, timing quality, audio quality,
 and held-out dialogue evaluation.

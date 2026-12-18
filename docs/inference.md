@@ -9,32 +9,29 @@ codebooks into a waveform. Cohere and alignment sidecars are not needed.
 ## Run a short sample
 
 Run from the repository root after installing the project. Choose an existing
-checkpoint from your run:
+checkpoint from an EmiliaDuplex run and [export its held-out user channel](../README.md#5-generate-a-response-from-a-held-out-conversation).
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 NO_TORCH_COMPILE=1 USE_HUB_KERNELS=NO \
+CUDA_VISIBLE_DEVICES=0 NO_TORCH_COMPILE=1 NO_CUDA_GRAPH=1 USE_HUB_KERNELS=NO \
 python infer_full_duplex.py \
-  --checkpoint runs/resident_ddp_online/checkpoint_00001000.pt \
-  --audio /datasets/dialogue/0001.wav \
-  --user-channel 1 --duration-seconds 8 \
-  --device cuda --greedy \
+  --checkpoint runs/lfm3_emilia_en_moshi_alignment/checkpoint_00001000.pt \
+  --audio runs/lfm3_emilia_en_moshi_alignment/user.wav \
+  --user-channel 0 --duration-seconds 14 \
+  --device cuda --disable-lfm3-triton --greedy \
   --output outputs/sample.json
 ```
 
 The adjacent `config.json` is loaded automatically. If the stored Temporal path
-belongs to another machine, add `--model models/SmolLM2-135M` (or the same
-backbone used in training). Do not substitute a different architecture.
+belongs to another machine, add `--model models/LFM3-1.7B` with the backbone used in training.
 The model checkpoint is memory-mapped on CPU before its weights are loaded.
 
-For LFM3 on a machine where its Triton convolution cannot compile, add
-`--disable-lfm3-triton`. This option is LFM3-specific and should not be included
-in a SmolLM2 command.
+The example selects the PyTorch convolution path for LFM3.
 
 ## Decoding controls
 
 | Option | Meaning |
 | --- | --- |
-| `--user-channel` | Input channel; default 1 for stereo user audio |
+| `--user-channel` | Select 0 for EmiliaDuplex stereo input or the exported mono WAV. The CLI default is 1. |
 | `--duration-seconds` | Total audio duration in seconds, defaulting to the input length |
 | `--repeat-penalty` | Subtract from previously seen word-start logits after the same word. Defaults to 0. The local launcher uses 3. |
 | `--greedy` | Argmax decoding; ignores temperature and top-k |
@@ -102,26 +99,6 @@ padded to the session length.
 conversation turns. No user transcript is produced. For four codebooks, the
 delay pattern is `[0, 0, 1, 1, 1, 0, 1, 1, 1]`.
 
-## End-to-end smoke demo
-
-```bash
-DEMO_PYTHON="$(command -v python)" \
-DEMO_MODEL=models/SmolLM2-135M \
-bash scripts/demo_online.sh
-```
-
-This separate script expects the checked-in DailyTalk paths to exist. It trains
-four microsteps on six-second crops with Cohere CPU offload and ordinary AdamW,
-then runs checkpoint inference. It writes under `runs/online_ddp_smoke` and
-`outputs/online_smoke_demo.*`; rerunning it reuses those locations.
-`EXTRACTION_BATCH_SIZE` and `TRAIN_BATCH_SIZE` override its default 8 and 2.
-This demo is not the resident long-training launcher.
-
-The flow follows the Mimi encode/generate/decode API pattern in
-[Kyutai's Moshi examples](https://github.com/kyutai-labs/moshi/tree/main/moshi),
-using this repository's custom Temporal/Depth checkpoint. Upstream pretrained
-Moshi checkpoints and `LMGen` are not drop-in substitutes for this model.
-
 ## Limits to interpreting a sample
 
 The WAV CLI uses the Temporal KV cache by default; `--no-kv-cache` selects
@@ -132,7 +109,8 @@ the full-prefix reference loop. Both the WAV CLI and microphone server stream Mi
 ```bash
 CUDA_VISIBLE_DEVICES=0 NO_TORCH_COMPILE=1 NO_CUDA_GRAPH=1 USE_HUB_KERNELS=NO \
 python demo_server.py \
-  --checkpoint runs/resident_ddp_online/checkpoint_00060000.pt
+  --checkpoint runs/lfm3_emilia_en_moshi_alignment/checkpoint_00001000.pt \
+  --disable-lfm3-triton
 ```
 
 Open http://127.0.0.1:8998 and click Start (시작). Use headphones. The demo
@@ -157,17 +135,6 @@ PCM, both at 24kHz. The acoustic delay introduces one frame of output startup.
 The browser ends a session if inference falls more than roughly 2 seconds
 behind input, rather than accumulating unbounded lag. This is a minimal
 single-user demo, not the upstream Moshi server or a production service.
-
-For a headless WebSocket check against a running server:
-
-```bash
-python scripts/test_demo_server.py \
-  --audio /data/db/daily-talk-contiguous/data_stereo/0.wav
-```
-
-This saves the generated waveform and reports wall time / generated duration
-(real-time factor). It does not test browser microphone permissions, physical
-audio playback, or subjective speech quality.
 
 The CLI reads the file into memory and processes one Mimi frame at a time
 (80 ms at 12.5 Hz). Each step encodes user audio and advances the Temporal

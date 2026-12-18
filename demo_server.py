@@ -38,6 +38,7 @@ def main():
     add_repetition_args(parser)
     parser.add_argument('--checkpoint', required=True)
     parser.add_argument('--model')
+    parser.add_argument('--disable-lfm3-triton', action='store_true')
     parser.add_argument('--device', default='cuda', choices=['cpu', 'cuda'])
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8998)
@@ -48,7 +49,6 @@ def main():
     defaults = {**penalties, 'greedy': not args.sample}
     args.config = None
     args.trust_remote_code = None
-    args.disable_lfm3_triton = False
     args.mimi_checkpoint = None
     from moshi.models import loaders
     args.mimi_repo = loaders.DEFAULT_REPO

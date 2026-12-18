@@ -6,14 +6,13 @@
 
 | Component | Role | Updated by optimizer? |
 | --- | --- | --- |
-| Cohere Transcribe 2 Nano (default) | Assistant transcription or forced word alignment | No |
+| Cohere Transcribe 2 | Assistant transcription or forced word alignment | No |
 | Mimi | User/assistant waveform to discrete audio codebooks | No |
 | Temporal Transformer | Shared causal dialogue state from text/audio history | Yes |
 | Text/audio embeddings and assistant text head | Stream representation and text prediction | Yes |
 | Moshi Depth Transformer and codebook heads | Assistant audio prediction within each frame | Yes |
 
-The Temporal backbone is initialized from a text model such as SmolLM2-135M or
-LFM3-1.7B. Both text input embeddings and lexical output-head rows are copied
+The Temporal backbone is initialized from the LFM3-1.7B text model in the reference run. Both text input embeddings and lexical output-head rows are copied
 from the pretrained causal LM, including untied output heads. PAD/EPAD and
 the input INIT row retain their new initialization. Input/output parameters
 remain independent during fine-tuning even when the source LM ties them.
@@ -66,7 +65,7 @@ User audio is never an audio loss target; no user-text head is trained.
 
 ## Objective
 
-Training CLI defaults:
+The EmiliaDuplex launcher weights the assistant text and audio losses as follows.
 
 ```text
 total = 1.0 × assistant_text_loss + 0.1 × assistant_audio_loss
@@ -95,8 +94,7 @@ least one acoustic-conditioned sample retained.
 
 For example, batch 4 and fraction 0.5 select two acoustic and two text-only
 examples. A fraction above zero requires configured batch size at least two.
-The low-memory resident launcher uses batch 1 and fraction 0; validation uses
-all available acoustic context.
+Validation uses all available acoustic context.
 
 ## Implementation map
 

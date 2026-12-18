@@ -3,7 +3,7 @@
 [README](../README.md) · [Data](data.md) · [Architecture](architecture.md) · [Troubleshooting](troubleshooting.md)
 
 Run from the repository root. Install the project first; the examples below
-use `python` from the activated environment, not a machine-specific Conda path.
+use the English EmiliaDuplex QA split and the LFM3-1.7B backbone.
 
 ## Text input masking
 
@@ -22,44 +22,65 @@ from `--text-only-fraction`, which removes audio from selected examples.
 ## Resident online DDP
 
 Each rank places the trainable model, frozen Mimi, and frozen Cohere on its
-local GPU. Only the trainable objective is wrapped in DDP. WAV loading occurs
-in DataLoader workers; Cohere extraction executes in the training process.
-Do not pass `--mimi-device` in DDP. CPU offload is optional and is not used by
-the resident launcher.
-
-For the small Depth configuration tested on two RTX 3070 8GB GPUs:
+local GPU. DDP wraps the trainable objective. The data loader decodes
+EmiliaDuplex stereo FLAC from Parquet and Cohere runs in the training process.
+The reference configuration keeps Mimi and Cohere on the rank's GPU.
 
 ```bash
-TRAIN_PYTHON="$(command -v python)" \
-TRAIN_MODEL=models/SmolLM2-135M \
-TRAIN_MANIFEST=train_data/dailytalk.audio_paths.jsonl \
-TRAIN_OUTPUT=runs/resident_ddp_online \
-ALIGNMENT_MODEL=CohereLabs/cohere-transcribe-2.0-nano \
-OPTIMIZER=adamw8bit \
-EXTRACTION_BATCH_SIZE=2 TRAIN_BATCH_SIZE=2 GRAD_ACCUM=4 \
-bash scripts/train_online.sh
+bash scripts/train_emliaduplex.sh
 ```
 
-This starts a new run with all duration-eligible manifest rows and full-length recordings; it
-does not resume a previous checkpoint. A 100,000-microstep run is the launcher
-default, not a convergence recommendation or a completed benchmark.
+The reference setup uses one GPU, extraction and training batches of four,
+gradient accumulation of two, and AdamW. The Depth Transformer uses dimension
+1024, 16 heads, four layers, FFN 4096 and four codebooks. Validation holds out
+0.1% of eligible session groups. Use a fresh output directory for a new run.
 
-The launcher uses Depth dimension 1024, 16 heads, four layers, FFN 4096 and a validation ratio of 0.001.
-The raw training CLI defaults are 1024, 16 heads, six layers, FFN 4096.
-Keep different architectures in separate output directories. LFM3-1.7B can be
-selected with `TRAIN_MODEL=models/LFM3-1.7B`; the launcher adds
-`--disable-lfm3-triton`. That larger resident setup has not been validated on
-these 8GB GPUs.
+## Running EmiliaDuplex command
+
+The live process was launched from
+`/home/ysw/Documents/eee/moshi_fd_self_align` at revision `b7e2332`.
+This example adapts the command observed on 2026-12-18 to use the repository-relative
+model directory. Run it from the repository root.
+The current checkout's launchers use the same arguments by default, with a
+dataset-specific source and output path for each corpus.
+
+```bash
+NO_TORCH_COMPILE=1 NO_CUDA_GRAPH=1 USE_HUB_KERNELS=NO \
+OMP_NUM_THREADS=4 PYTORCH_ALLOC_CONF=expandable_segments:True \
+/home/ysw/Documents/anaconda3/envs/moshi_finetune/bin/python \
+  -u -m torch.distributed.run --standalone --nproc_per_node=1 \
+  train_full_duplex.py \
+  --emiliaduplex-root /home/ysw/Documents/DB/EmiliaDuplex/validation \
+  --emiliaduplex-language en \
+  --model models/LFM3-1.7B \
+  --disable-lfm3-triton --online-extraction \
+  --alignment-model CohereLabs/cohere-transcribe-2.0 --alignment-language en \
+  --extraction-batch-size 4 --batch-size 4 --grad-accum 2 \
+  --text-only-fraction 0.5 --gradient-checkpointing --mimi-chunk-seconds 1 \
+  --depformer-dim 1024 --depformer-heads 16 --depformer-layers 4 \
+  --depformer-ffn-dim 4096 --num-codebooks 4 \
+  --audio-loss-weight 0.1 --text-loss-weight 1 --semantic-loss-weight 100 \
+  --text-padding-weight 0.5 --learning-rate 2e-4 --temporal-learning-rate 2e-5 \
+  --optimizer adamw --steps 100000 --num-workers 0 \
+  --min-duration 5 --max-duration 150 \
+  --valid-ratio 0.001 --valid-every 500 --valid-batches 4 \
+  --log-every 1 --save-every 1000 --output runs/lfm3_emilia_en_moshi_alignment
+```
+
+The running revision used a seeded row split with 59,624 training and 60
+validation rows. Fresh runs in this checkout use session-based splitting,
+alignment quality filters and 30% text input masking. Use the running revision
+when the original training behavior is required.
 
 ## Batch and update accounting
 
 Three independent controls matter:
 
-| Control | Meaning | Resident launcher default |
+| Control | Meaning | EmiliaDuplex launcher default |
 | --- | --- | --- |
-| `--extraction-batch-size` / `EXTRACTION_BATCH_SIZE` | Recordings accumulated for Cohere, per rank | 2 |
-| `--batch-size` / `TRAIN_BATCH_SIZE` | Examples in one forward/backward microbatch, per rank | 2 |
-| `--grad-accum` / `GRAD_ACCUM` | Microsteps per optimizer update | 4 |
+| `--extraction-batch-size` | Recordings accumulated for Cohere, per rank | 4 |
+| `--batch-size` | Examples in one forward/backward microbatch, per rank | 4 |
+| `--grad-accum` | Microsteps per optimizer update | 2 |
 
 The extraction size must be a positive multiple of training batch size. An
 extraction batch of two can feed two training microbatches of one. It does not
@@ -73,7 +94,7 @@ effective examples/update = world_size × training_batch_size × grad_accum
 
 | GPUs | Train batch/rank | Accumulation | Effective examples/update |
 | --- | --- | --- | --- |
-| 2 | 1 | 4 | 8 |
+| 1 | 4 | 2 | 8 |
 | 2 | 2 | 2 | 8 |
 | 2 | 2 | 4 | 16 |
 
@@ -83,67 +104,31 @@ microbatch requirement, not model or optimizer state memory. Short final
 batches can have fewer examples, so the formula is nominal rather than exact
 for every update.
 
-`--steps` counts microsteps, not optimizer updates. With accumulation 4,
-100,000 microsteps normally mean 25,000 updates. A final partial accumulation
+`--steps` counts microsteps, not optimizer updates. With accumulation 2,
+100,000 microsteps normally mean 50,000 updates. A final partial accumulation
 is also stepped. Logging, validation, checkpoint names, and save intervals use
 microstep counts.
 
 ## Launcher controls
 
-All variables below are accepted by `scripts/train_online.sh`:
+Edit the training options directly in the script you run. Each launcher has its own copy of the EmiliaDuplex settings.
+The Python and model paths point to the reference machine. The launcher uses
+one GPU. Append CLI options to override individual settings for one run.
+Use `TRAIN_OUTPUT` to select the directory for checkpoints and `train.log`.
 
-| Variable | Default / effect |
-| --- | --- |
-| `TRAIN_PYTHON`, `TRAIN_MODEL` | Override the server paths. If absent, the launcher falls back to `python3` and `models/SmolLM2-135M` |
-| `TRAIN_MANIFEST` | `train_data/dailytalk.audio_paths.jsonl` |
-| `EMILIADUPLEX_ROOT` | If set, read EmiliaDuplex Parquet directly instead of `TRAIN_MANIFEST` |
-| `EMILIADUPLEX_LANGUAGE` | `en` when using `EMILIADUPLEX_ROOT`. Explicit `--dataset` sources use all languages unless filtered with `--emiliaduplex-language`. |
-| `TRAIN_OUTPUT` | `runs/resident_ddp_online` |
-| `CUDA_VISIBLE_DEVICES`, `NUM_GPUS` | Use visible GPUs; launcher defaults to one process per visible GPU and checks the requested count |
-| `EXTRACTION_BATCH_SIZE`, `TRAIN_BATCH_SIZE`, `GRAD_ACCUM` | `2`, `2`, `4` |
-| `NUM_WORKERS` | `0` by default; avoids forking DataLoader workers after CUDA model initialization |
-| `TEXT_ONLY_FRACTION` | `0.5` (set to 0 for batch size 1) |
-| `OPTIMIZER` | `adamw`; explicitly choose `adamw8bit` for the tested resident 8GB setup |
-| `ALIGNMENT_LANGUAGE` | `en`; individual rows may override it |
-| `ALIGNMENT_MODEL` | Launcher fallback: `CohereLabs/cohere-transcribe-2.0`; explicitly select Nano as above. The direct Python CLI defaults to Nano. |
-| `TRAIN_STEPS`, `SAVE_EVERY` | `100000`, `1000` microsteps |
-| `NUM_WORKERS`, `OMP_NUM_THREADS` | `0`, `4` |
-| `MIN_DURATION`, `MAX_DURATION` | `5`, `200` seconds; exclude files outside this inclusive range |
+## Short training run
 
-The launcher also enables gradient checkpointing, roughly one-second Mimi
-streaming chunks, allocator expandable segments, and compatibility settings
-for the tested Python 3.14 environment. It appends console output to
-`TRAIN_OUTPUT/train.log`. Use a fresh output directory for a new experiment.
-
-For one GPU, set `NUM_GPUS=1 CUDA_VISIBLE_DEVICES=0`. The launcher still uses
-torchrun with a single process. Effective batch then changes accordingly.
-
-## Explicit CLI and short validation run
-
-This verifies resident online extraction on full recordings, including a real
-optimizer update. It is not the synthetic `--smoke-test` path:
+Run a few microsteps on EmiliaDuplex with a separate output directory. This
+exercises online extraction, an optimizer update, validation and checkpoint saving.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 NO_TORCH_COMPILE=1 USE_HUB_KERNELS=NO \
-OMP_NUM_THREADS=4 PYTORCH_ALLOC_CONF=expandable_segments:True \
-python -m torch.distributed.run --standalone --nproc_per_node=2 \
-  train_full_duplex.py \
-  --manifest train_data/dailytalk.audio_paths.jsonl \
-  --model models/SmolLM2-135M \
-  --online-extraction --alignment-language en --extraction-batch-size 2 \
-  --batch-size 1 --grad-accum 4 --text-only-fraction 0 \
-  --gradient-checkpointing --mimi-chunk-seconds 1 --optimizer adamw8bit \
-  --depformer-dim 128 --depformer-heads 4 --depformer-layers 2 \
-  --depformer-ffn-dim 512 \
-  --steps 4 --data-limit 20 --num-workers 0 \
-  --valid-every 4 --valid-batches 1 --log-every 1 --save-every 4 \
-  --output runs/resident_ddp_adamw8bit_test
+TRAIN_OUTPUT=runs/lfm3_emilia_en_smoke \
+bash scripts/train_emliaduplex.sh --steps 2 --save-every 2 \
+  --extraction-batch-size 1 --batch-size 1 --text-only-fraction 0 \
+  --data-limit 64 --valid-every 2 --valid-batches 1
 ```
 
-For production runs, omit `--data-limit` and `--crop-seconds`. Check segmentation,
-label quality, and split independence in [data preparation](data.md). Online
-mode applies duration bounds before splitting; legacy coverage/word filters
-remain specific to sidecar mode.
+Omit `--data-limit` for full-corpus training.
 
 ## Optimizer and model loading
 
@@ -153,9 +138,9 @@ precision; large optimizer states are quantized. Smaller tensors retain FP32
 states. Both choices preserve Temporal LR `2e-5`, new-module LR `2e-4`, betas
 `(0.9, 0.95)`, and weight decay `0.1`.
 
-Known missing Temporal paths `models/SmolLM2-135M` and `models/LFM3-1.7B` are
+The missing reference Temporal model at `models/LFM3-1.7B` is
 downloaded by rank 0; other ranks wait. LFM3 remote code is trusted by default
-unless overridden. Cohere defaults to `CohereLabs/cohere-transcribe-2.0-nano` and is
+unless overridden. The launcher uses `CohereLabs/cohere-transcribe-2.0`, which is
 loaded via Transformers/Hugging Face cache. Mimi resolves from Kyutai unless
 `--mimi-checkpoint` is supplied. Prepare downloads before a long offline run.
 
@@ -186,7 +171,7 @@ training metrics are averaged across ranks at log intervals. The legacy manifest
 Resume keeps the saved split.
 
 ```bash
-tensorboard --logdir runs/resident_ddp_online/tensorboard
+tensorboard --logdir runs/lfm3_emilia_en_moshi_alignment/tensorboard
 ```
 
 ## Resume training
@@ -198,9 +183,9 @@ absolute. With a checkpoint at 7,000 and `--steps 100000`, the next microstep
 is 7,001. Training after the last completed checkpoint must be repeated.
 
 ```bash
-TRAIN_OUTPUT=runs/continued TRAIN_STEPS=100000 \
-bash scripts/train_online.sh --dataset /data/behavior-sd/train \
-  --resume runs/original/checkpoint_00007000.pt
+TRAIN_OUTPUT=runs/continued \
+bash scripts/train_emliaduplex.sh \
+  --resume runs/lfm3_emilia_en_moshi_alignment/checkpoint_00007000.pt
 ```
 
 Rank 0 atomically replaces each checkpoint after an optimizer update. A save
@@ -218,9 +203,9 @@ operations can still affect future filtering and training. Use a separate output
 directory when branching from an earlier checkpoint. Do not run two writers
 against one output directory.
 
-### Migrate the old single-GPU EmiliaDuplex run
+### Migrate the running EmiliaDuplex checkpoint
 
-The original `to_server_duplexemiliat` files contain no sampler cursor or RNG
+The running revision stores checkpoints without a sampler cursor or RNG
 state. Keep the original `config.json` and `split.json` beside the checkpoint.
 For the first epoch only, `--legacy-emilia-order` estimates the original
 PyTorch shuffle using the original seed and loader initialization. It assumes
@@ -229,45 +214,22 @@ no rejected rows after extraction, and a completed accumulation window.
 The original order cannot be verified from those files. The legacy path keeps
 the original alignment behavior and reads the saved masking configuration.
 
-For the English LFM3 run, set `OLD_RUN` to the original output directory and
-activate the original Python environment. Select a completely written file.
+Use a completely written checkpoint and a separate output directory.
 
 ```bash
-TRAIN_PYTHON="$(command -v python)" NUM_GPUS=1 \
-EMILIADUPLEX_ROOT="$HOME/Documents/DB/EmiliaDuplex/validation" \
-EMILIADUPLEX_LANGUAGE=en EXTRACTION_BATCH_SIZE=4 TRAIN_BATCH_SIZE=4 \
-GRAD_ACCUM=2 MAX_DURATION=150 TRAIN_STEPS=100000 \
+LIVE_RUN="$HOME/Documents/eee/moshi_fd_self_align/runs/lfm3_emilia_en_moshi_alignment"
 TRAIN_OUTPUT=runs/lfm3_emilia_continued \
-bash scripts/train_online.sh --disable-lfm3-triton \
-  --resume "$OLD_RUN/checkpoint_00007000.pt" --legacy-emilia-order
+bash scripts/train_emliaduplex.sh \
+  --resume "$LIVE_RUN/checkpoint_00008000.pt" --legacy-emilia-order
 ```
 
-At step 7,000 this skips 28,000 of the 59,624 shuffled training rows. Subsequent
+At step 8,000 this skips 32,000 of the 59,624 shuffled training rows. Subsequent
 checkpoints store the actual order and cursor. Omit `--legacy-emilia-order`
 when resuming one of those checkpoints. The next epoch uses the new sampler.
 
-## What has been verified
+## Earlier verification
 
-After disabling Mimi CUDA Graph capture, the Nano configuration completed
-32 microsteps on two RTX 3070 8GB GPUs, including eight AdamW8bit updates,
-validation/checkpoint saving at steps 16 and 32, and continued training after
-the intermediate validation. It used the full 5–45s-filtered DailyTalk
-manifest (2,161 eligible recordings), extraction batch 2, training batch 1,
-accumulation 4, and no CPU offload. Training total loss changed from 14.6917
-to 11.7958; final one-microbatch validation loss was 11.2194. Non-PAD text
-accuracy remained zero. This is a stability check, not a convergence claim
-or a full-epoch/long-run guarantee.
-
-The following historical smoke used the larger `cohere-transcribe-2.0` model,
-before Nano became the default. It is not a Nano benchmark or proof of
-long-run memory stability.
-
-On 2026-12-15, two RTX 3070 8GB GPUs completed resident online extraction batch
-2/rank, train batch 1/rank, accumulation 4, full recordings from a 20-row subset,
-one AdamW8bit update, validation, and checkpoint saving. Validation total loss
-was `14.4495`; non-PAD text accuracy was zero. This establishes execution only.
-
-A separate four-step test used six-second crops and Cohere CPU offload with
-ordinary AdamW, then generated a six-second stereo sample. It did not produce
-meaningful dialogue. Neither test establishes long-run convergence or quality
-on a 300-hour corpus.
+The earlier DailyTalk stability test used SmolLM2, a smaller Depth Transformer,
+Cohere Nano and 8-bit AdamW on two RTX 3070 GPUs. It completed 32 microsteps
+and saved validation checkpoints at steps 16 and 32. Treat those measurements
+as specific to that setup when sizing the EmiliaDuplex LFM3 run.

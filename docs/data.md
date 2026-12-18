@@ -5,34 +5,45 @@
 ## Recording contract
 
 One sample is a conversation on a shared time axis. Training requires separate
-user and assistant channels, with silence preserved between utterances. Default
-mapping is assistant channel 0 and user channel 1; channel indices are zero-based.
+user and assistant channels, with silence preserved between utterances. EmiliaDuplex
+stores the user on channel 0 and the assistant on channel 1. Indices are zero-based.
 Do not average stereo to mono or independently trim the channels. Doing so loses
 speaker separation or changes the response timing the model is learning.
 
 `sphn` loads training audio at 24kHz. Cohere receives the assistant channel
 resampled to 16kHz. Durations and frame counts come from the loaded waveform.
-Mono input is supported for inference, not for this paired training loader.
+The raw DailyTalk adapter assembles mono turns into two tracks in memory.
+It orders turns by `utterance_idx`, assigns speaker 0 to the assistant and
+speaker 1 to the user, and fills the opposite channel with silence. It skips
+incomplete conversations. The metadata provides turn order only, so adjacent
+clips play back to back without inferred pauses or overlap.
 
-## Select online data by path
+## Dataset launchers
 
-Pass one homogeneous training folder per `--dataset`. For example,
+Run from the repository root. Each launcher passes a plain path to `--dataset`.
+The loader detects the format from the files and metadata under that path. Each dataset script contains its own input,
+output, training options and torchrun command. Edit the script for the dataset
+you plan to train. Override a setting for one run with
+`bash scripts/train_behavior_sd.sh --grad-accum 4`.
 
-```bash
-bash scripts/train_online.sh --dataset /data/EmiliaDuplex/validation
-bash scripts/train_online.sh --dataset /data/behavior-sd/train --dataset /data/otospeech/train
-```
+| Dataset | Command | Input path in the script |
+| --- | --- | --- |
+| EmiliaDuplex | `bash scripts/train_emliaduplex.sh` | The root is `~/Documents/DB/EmiliaDuplex/validation`. Point it at `data/qa` to use the local training shard. |
+| Behavior-SD | `bash scripts/train_behavior_sd.sh` | The root is `~/Documents/DB/behavior-sd/train`. Use extracted FLAC with SODA JSON sidecars. |
+| DailyTalk | `bash scripts/train_dailytalk.sh` | Point to the root containing `metadata.json` and `data/`. The loader also recognizes prepared stereo WAV folders and JSONL manifests. |
+| otoSpeech | `bash scripts/train_otospeech.sh` | Set the dataset path to extracted stereo FLAC, a directory of uncompressed TAR shards, or one shard. |
 
-Each adapter recognizes its own input. EmiliaDuplex reads Parquet, Behavior-SD
-reads FLAC with SODA sidecars, and otoSpeech reads extracted FLAC or uncompressed
-TAR shards. DailyTalk accepts a JSONL file, a folder with one JSONL, or prepared
-stereo WAVs. Raw mono utterances require pairing first. To override detection,
-pass `--dataset TYPE=PATH`. Run `python train_full_duplex.py --help` for names.
+Behavior-SD, otoSpeech and ordinary DailyTalk manifests use assistant channel 0
+and user channel 1.
+
+To combine distinct corpora, pass one `--dataset PATH` per source to
+`bash scripts/train_emliaduplex.sh`. Use `--emiliaduplex-language en` when adding
+EmiliaDuplex through an explicit `--dataset` option.
 
 All adapters supply synchronized 24 kHz waveforms to the same alignment,
 filtering, Mimi and training code. Each source needs a stable session key.
 The split groups by corpus and session across folders, including both otoSpeech
-formats. DailyTalk uses `session_id` when provided and the resolved audio path
+formats. Raw DailyTalk uses the dialogue ID. DailyTalk JSONL uses `session_id` when provided and the resolved audio path
 otherwise. Distinct files from the same conversation need a shared ID.
 
 To add a dataset, subclass `AlignedAudioDataset` with a unique
@@ -42,10 +53,10 @@ in `full_duplex/datasets.py`. Keep format-specific options in the adapter.
 
 ## EmiliaDuplex Parquet input
 
-`--dataset emiliaduplex=/data/EmiliaDuplex/validation` reads the
+`--dataset /data/EmiliaDuplex/validation` reads the
 `qa/**/*.parquet` files directly. Install the updated `requirements.txt` first.
 Add `--emiliaduplex-language en` to retain English rows only. The resident
-training launcher defaults to English when using `EMILIADUPLEX_ROOT`.
+training launcher defaults to English for EmiliaDuplex.
 Use it with `--online-extraction`; no WAV export or JSONL manifest is needed.
 The loader scans duration metadata, then reads embedded stereo FLAC from the
 selected row group on demand. EmiliaDuplex channel 0 is the user and channel 1
@@ -55,12 +66,10 @@ Cohere. By default Cohere transcribes the assistant audio. Add
 `--emiliaduplex-use-turn-text` to force-align the concatenated supervised
 assistant turn texts instead; check transcript fidelity before using this mode.
 
-Example:
+To use another copy of the QA split:
 
 ```bash
-python train_full_duplex.py \
-  --dataset emiliaduplex=/data/EmiliaDuplex/validation \
-  --online-extraction --max-duration 200 --output runs/emiliaduplex
+bash scripts/train_emliaduplex.sh --dataset /data/EmiliaDuplex/validation/qa --emiliaduplex-language en
 ```
 
 Repeat `--dataset` to combine sources. The trainer groups windows by
@@ -84,8 +93,8 @@ directory. Optional fields:
 | --- | --- | --- |
 | `assistant_text` | Full assistant-channel transcript for forced alignment | ASR transcription |
 | `language` | Cohere language code for this recording | `--alignment-language`, otherwise automatic |
-| `assistant_channel` | Assistant waveform and audio target channel | `0` |
-| `user_channel` | User audio context channel | `1` |
+| `assistant_channel`, `user_channel` | Explicit channel indices | `0`, `1` |
+| `session_id` | Hold out entire sessions in registered dataset mode | Resolved audio path when IDs are unavailable |
 
 `duration`, `user_text`, and `turns` are not used by the online loader. A legacy
 `path` key is accepted as a fallback; use `audio_path` for new datasets.
@@ -107,7 +116,7 @@ does not require turn labels or perform speaker diarization.
 
 ## What online extraction does
 
-Workers load WAVs. The parent training process accumulates
+The dataset adapter decodes waveforms. The parent training process accumulates
 `--extraction-batch-size` recordings, then runs Cohere on the rank's GPU.
 Samples with known text use encoder alignment; samples without text use
 generation plus alignment logits. A mixed extraction batch therefore makes
@@ -127,9 +136,9 @@ Inspect dropped pieces on fast speech and languages with many BPE pieces per wor
 ## Corpus checks before long training
 
 Online mode applies `--min-duration` and `--max-duration` before the
-train/validation split. Defaults are 5 and 200 seconds, inclusive. File lengths
-are probed with `sphn.durations`; the waveform is not loaded into training
-tensors during this scan. A manifest `duration` is not trusted in place of the
+train/validation split. The launcher retains 5–150 seconds, inclusive. EmiliaDuplex reads duration
+metadata from Parquet and decodes audio on demand. For JSONL, durations are
+probed with `sphn.durations`. A manifest `duration` is not trusted in place of the
 actual file length. Missing/unreadable lengths fail early with the file path.
 The log reports retained hours and the number rejected by duration.
 
@@ -179,7 +188,3 @@ speaker string is not used to select a role. Defaults from the training CLI
 retain 5–200s recordings, at least five words, 0.5–2.5 words/s, valid timestamps,
 5–80% coverage, and no BPE collision. The strict collision filter differs from
 online shifting.
-
-`scripts/transcribe_user_hyp.py` is a separate legacy user-channel utility.
-It expects `path` and produces `user_hyp`/user sidecars; it is not part of the
-current assistant-target online training path.

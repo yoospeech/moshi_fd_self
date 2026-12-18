@@ -81,6 +81,31 @@ class RegistryTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.parse("--dataset", str(root / "missing"))
 
+    def test_raw_dailytalk_turn_order_and_missing_audio(self):
+        import json
+        import numpy as np
+        import soundfile as sf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "data" / "1"
+            folder.mkdir(parents=True)
+            turns = {"1": {"utterance_idx": 1, "speaker": 0},
+                     "0": {"utterance_idx": 0, "speaker": 1}}
+            (root / "metadata.json").write_text(json.dumps({"0": turns, "1": turns}))
+            for name in ("0_1_d1.wav", "1_0_d1.wav"):
+                sf.write(folder / name, np.full(72000, 0.5), 24000)
+            args, sources = self.parse("--dataset", tmp)
+            cfg = SimpleNamespace(text_padding_id=0, text_epad_id=1)
+            dataset, = build_datasets(args, sources, None, cfg)
+            self.assertEqual(dataset.rejected["incomplete"], 1)
+            self.assertEqual(dataset.session_group(0), "1")
+            row = dataset[0]
+            self.assertGreater(row["waveform"][100].item(), 0)
+            self.assertEqual(row["assistant_waveform"][100].item(), 0)
+            self.assertEqual(row["waveform"][-100].item(), 0)
+            self.assertGreater(row["assistant_waveform"][-100].item(), 0)
+
     def test_tar_and_extracted_share_session_split(self):
         from full_duplex.datasets import split_sessions
         from full_duplex.otospeech import OtoSpeechDataset

@@ -5,6 +5,7 @@ from .dataset import AlignedAudioDataset, OnlineConversationDataset
 
 # Importing an adapter registers its dataset name and CLI hooks.
 from .behavior_sd import BehaviorSDDataset  # noqa: F401
+from .dailytalk import DailyTalkRawDataset  # noqa: F401
 from .emiliaduplex import EmiliaDuplexDataset  # noqa: F401
 from .otospeech_tar import OtoSpeechTarDataset  # noqa: F401
 from .otospeech import OtoSpeechDataset  # noqa: F401

@@ -36,10 +36,11 @@ class FullDuplexConfig:
     depformer_heads: int = 16
     depformer_layers: int = 6
     depformer_ffn_dim: int = 4096
-    audio_loss_weight: float = 0.1
+    audio_loss_weight: float = 1.0
     text_loss_weight: float = 1.0
     semantic_loss_weight: float = 100.0
     text_padding_weight: float = 0.5
+    weight_epad_as_padding: bool = True
     text_padding_id: int = 49152
     text_epad_id: int = 49153
 
@@ -203,10 +204,12 @@ class MoshiFullDuplexModel(LMModel):
         text_logits = self.text_linear(temporal_hidden)
         return temporal_hidden, text_logits.unsqueeze(1)
 
-    def forward_text_step(self, frame: torch.Tensor, cache):
+    def forward_text_step(self, frame: torch.Tensor, cache, *, position: int):
         """Advance one unpadded inference frame, retaining Temporal state."""
         output = self.transformer(
             inputs_embeds=self._embed_streams(frame, None),
+            # Hybrid caches can report the convolution state length at layer 0.
+            position_ids=frame.new_full((1, 1), position),
             past_key_values=cache,
             use_cache=True,
             return_dict=True,
@@ -301,6 +304,7 @@ def masked_multistream_loss(
     streams: torch.Tensor,
     *,
     text_padding_id: int | None = None,
+    text_epad_id: int | None = None,
     text_padding_weight: float = 0.5,
     audio_logits: torch.Tensor | None = None,
     audio_mask: torch.Tensor | None = None,
@@ -317,9 +321,13 @@ def masked_multistream_loss(
         logits = text_logits[:, channel][mask].float()
         targets = text_targets[:, channel][mask]
         losses = nn.functional.cross_entropy(logits, targets, reduction="none")
-        if text_padding_id is not None:
+        if text_padding_id is not None or text_epad_id is not None:
+            padding = torch.zeros_like(targets, dtype=torch.bool)
+            for padding_id in (text_padding_id, text_epad_id):
+                if padding_id is not None:
+                    padding |= targets == padding_id
             weights = torch.where(
-                targets == text_padding_id,
+                padding,
                 losses.new_tensor(text_padding_weight),
                 losses.new_tensor(1.0),
             )

@@ -281,7 +281,7 @@ def _generate_frames(
         elif not frames:
             return
         users.append(codes)
-        temporal, text_logits, cache = model.forward_text_step(pattern, cache)
+        temporal, text_logits, cache = model.forward_text_step(pattern, cache, position=step)
         if codes is None:  # Flush delayed audio without starting another text frame.
             text_token = config.text_padding_id
         else:

@@ -42,7 +42,7 @@ mkdir -p "$train_output"
   --mimi-chunk-seconds 1 \
   --depformer-dim 1024 --depformer-heads 16 --depformer-layers 4 \
   --depformer-ffn-dim 4096 --num-codebooks 4 \
-  --audio-loss-weight 0.1 --text-loss-weight 1 --semantic-loss-weight 100 \
+  --audio-loss-weight 1.0 --text-loss-weight "${TEXT_LOSS_WEIGHT:-1.0}" --semantic-loss-weight 10.0 \
   --text-padding-weight 0.5 --learning-rate 2e-4 --temporal-learning-rate 2e-5 \
   --optimizer "${OPTIMIZER:-adamw}" \
   --steps "${TRAIN_STEPS:-100000}" --num-workers "${NUM_WORKERS:-0}" \

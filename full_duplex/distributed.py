@@ -39,11 +39,12 @@ class TrainingObjective(nn.Module):
 
     def __init__(
         self, model, padding_id, padding_weight, text_loss_weight,
-        audio_loss_weight, semantic_loss_weight
+        audio_loss_weight, semantic_loss_weight, *, text_epad_id=None
     ):
         super().__init__()
         self.model = model
         self.padding_id = padding_id
+        self.text_epad_id = text_epad_id
         self.padding_weight = padding_weight
         self.text_loss_weight = text_loss_weight
         self.audio_loss_weight = audio_loss_weight
@@ -56,6 +57,7 @@ class TrainingObjective(nn.Module):
         return masked_multistream_loss(
             text_logits, text_mask, streams,
             text_padding_id=self.padding_id,
+            text_epad_id=self.text_epad_id,
             text_padding_weight=self.padding_weight,
             text_loss_weight=self.text_loss_weight,
             audio_logits=audio_logits,

@@ -69,7 +69,7 @@ User audio is never an audio loss target; no user-text head is trained.
 Training CLI defaults:
 
 ```text
-total = 1.0 × assistant_text_loss + 0.1 × assistant_audio_loss
+total = 1.0 × assistant_text_loss + 1.0 × assistant_audio_loss
 ```
 
 Text cross-entropy weights PAD frames by 0.5 and other targets, including EPAD,

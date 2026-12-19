@@ -120,13 +120,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mimi-repo", default=moshi_loaders.DEFAULT_REPO)
     parser.add_argument("--mimi-device", help="e.g. cuda:1; defaults to the training device")
     parser.add_argument("--output", default="runs/full_duplex")
+    parser.add_argument("--resume-from-checkpoint", type=Path,
+                        help="restore model, optimizer and training step from a .pt checkpoint")
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument(
         "--text-only-fraction", type=float, default=0.5,
         help="fraction of each training batch with audio removed (default: 0.5)",
     )
     parser.add_argument("--grad-accum", type=int, default=1)
-    parser.add_argument("--steps", type=int, default=1000)
+    parser.add_argument("--steps", type=int, default=1000, help="total target microsteps, including resumed steps")
     parser.add_argument("--learning-rate", type=float, default=2e-4)
     parser.add_argument('--optimizer', choices=('adamw', 'adamw8bit'), default='adamw')
     parser.add_argument("--temporal-learning-rate", type=float, default=2e-5)
@@ -143,16 +145,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--depformer-layers", type=int, default=6)
     parser.add_argument("--depformer-ffn-dim", type=int, default=4096)
     parser.add_argument(
-        "--audio-loss-weight", type=float, default=0.1,
+        "--audio-loss-weight", type=float, default=1.0,
         help="assistant feedback-audio loss weight; 0 disables assistant audio prediction",
     )
     parser.add_argument("--text-loss-weight", type=float, default=1.0)
     parser.add_argument("--semantic-loss-weight", type=float, default=100.0)
+    parser.add_argument("--pad-only-weight", action="store_true",
+                        help="apply text padding weight only to PAD, as in older runs")
     parser.add_argument(
         "--text-padding-weight",
         type=float,
         default=0.5,
-        help="PAD loss weight relative to non-PAD text tokens (default: 0.5)",
+        help="PAD and EPAD loss weight relative to other text tokens (default: 0.5)",
     )
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--log-every", type=int, default=10)
@@ -180,6 +184,25 @@ def save_checkpoint(model: MoshiFullDuplexModel, optimizer: torch.optim.Optimize
         output / f"checkpoint_{step:08d}.pt",
     )
     (output / "config.json").write_text(json.dumps(model.checkpoint_metadata(), indent=2), encoding="utf-8")
+
+
+def restore_checkpoint(path, model, optimizer, *, target_steps, grad_accum, output) -> int:
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    step = checkpoint["step"]
+    if type(step) is not int or not 0 <= step < target_steps:
+        raise ValueError("Checkpoint step must be below the total target --steps")
+    if step % grad_accum:
+        raise ValueError("Checkpoint step must fall on a gradient accumulation boundary")
+    if any(p.stem.removeprefix("checkpoint_").isdecimal()
+           and int(p.stem.removeprefix("checkpoint_")) > step
+           for p in output.glob("checkpoint_*.pt")):
+        raise ValueError("Output already contains a newer checkpoint; choose a different --output")
+    optimizer_type = f"{type(optimizer).__module__}.{type(optimizer).__name__}"
+    if checkpoint.get("optimizer_type", optimizer_type) != optimizer_type:
+        raise ValueError(f"Checkpoint optimizer differs from the selected {optimizer_type}")
+    model.load_state_dict(checkpoint["model"], strict=True)
+    optimizer.load_state_dict(checkpoint["optimizer"])
+    return step
 
 
 def print_model_summary(
@@ -343,6 +366,7 @@ def evaluate(
                 text_logits, text_mask,
                 streams,
                 text_padding_id=text_padding_id,
+                text_epad_id=config.text_epad_id if config.weight_epad_as_padding else None,
                 text_padding_weight=config.text_padding_weight,
                 audio_logits=audio_logits,
                 audio_mask=audio_mask,
@@ -428,6 +452,7 @@ def run_training() -> None:
         text_loss_weight=args.text_loss_weight,
         semantic_loss_weight=args.semantic_loss_weight,
         text_padding_weight=args.text_padding_weight,
+        weight_epad_as_padding=not args.pad_only_weight,
     )
     model = MoshiFullDuplexModel(config, dtype=dtype, device=device)
     if args.gradient_checkpointing:
@@ -479,6 +504,7 @@ def run_training() -> None:
         config.text_loss_weight,
         config.audio_loss_weight,
         config.semantic_loss_weight,
+        text_epad_id=config.text_epad_id if config.weight_epad_as_padding else None,
     )
     if world_size > 1:
         # The backbone's own token embedding is bypassed by inputs_embeds.
@@ -502,6 +528,17 @@ def run_training() -> None:
         device=device,
     )
     print(f'rank={rank} optimizer={args.optimizer}', flush=True)
+
+    step = 0
+    if args.resume_from_checkpoint is not None:
+        if args.smoke_test:
+            raise ValueError("--resume-from-checkpoint requires a dataset run")
+        step = restore_checkpoint(
+            args.resume_from_checkpoint, model, optimizer,
+            target_steps=args.steps, grad_accum=args.grad_accum, output=Path(args.output),
+        )
+        if primary:
+            print(f"Resumed at step {step} from {args.resume_from_checkpoint}", flush=True)
 
     if args.smoke_test:
         # Valid DSM controls plus random Mimi codes. This checks the complete
@@ -629,7 +666,6 @@ def run_training() -> None:
         target_steps = args.steps
 
     optimizer.zero_grad(set_to_none=True)
-    step = 0
     epoch = 0
     while step < target_steps:
         if train_sampler is not None:
@@ -701,7 +737,7 @@ def run_training() -> None:
                     f"{rq_log}",
                     flush=True,
                 )
-            if primary and not args.smoke_test and step % args.save_every == 0:
+            if primary and not args.smoke_test and sync and step % args.save_every == 0:
                 save_checkpoint(model, optimizer, step, Path(args.output))
             validate = valid_loader is not None and step % args.valid_every == 0
             if validate:

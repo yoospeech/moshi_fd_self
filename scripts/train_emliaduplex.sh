@@ -4,7 +4,7 @@ set -euo pipefail
 export NO_TORCH_COMPILE=1
 export NO_CUDA_GRAPH=1
 export USE_HUB_KERNELS=NO
-export OMP_NUM_THREADS=4
+export OMP_NUM_THREADS=0
 export PYTORCH_ALLOC_CONF=expandable_segments:True
 
 output="${TRAIN_OUTPUT:-runs/lfm3_emilia_en_moshi_alignment}"
@@ -34,8 +34,8 @@ train_args=(
   --alignment-language en
 
   # Batching and memory
-  --extraction-batch-size 4
-  --batch-size 4
+  --extraction-batch-size 8
+  --batch-size 8
   --grad-accum 2
   --text-only-fraction 0.5
   --gradient-checkpointing
@@ -49,8 +49,8 @@ train_args=(
   --num-codebooks 4
 
   # Loss weights
-  --audio-loss-weight 0.1
-  --text-loss-weight 1
+  --audio-loss-weight 0.5
+  --text-loss-weight 0.5
   --semantic-loss-weight 100
   --text-padding-weight 0.5
 

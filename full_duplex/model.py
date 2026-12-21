@@ -9,6 +9,7 @@ from pathlib import Path
 import torch
 from torch import nn
 from transformers import AutoConfig, AutoModelForCausalLM
+from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 
 
 _MOSHI_SOURCE = Path(__file__).resolve().parent.parent / "thirdparty" / "moshi" / "moshi"
@@ -219,12 +220,36 @@ class MoshiFullDuplexModel(LMModel):
             previous_mask = cache_state.get("attention_mask")
             if previous_mask is not None:
                 attention_mask = torch.cat([previous_mask, attention_mask], dim=-1)
+        past = cache_state.get("past_key_values") if cache_state is not None else None
+        model_mask = attention_mask
+        position_args = {}
+        config = self.transformer.config
+        if cache_state is not None and config.model_type == "lfm3":
+            # Leading ShortConv layers can report a constant cache length.
+            # The accumulated mask includes every frame, including masked ones.
+            end = attention_mask.shape[1]
+            start = end - hidden.shape[1]
+            positions = torch.arange(start, end, device=hidden.device).unsqueeze(0)
+            position_args["position_ids"] = positions
+            # Single-token decode normally skips recurrent masking. Duplex
+            # frames can be entirely absent even during incremental decoding.
+            model_mask = {"conv": attention_mask[:, start:]}
+            for kind, make_mask in (
+                ("full_attention", create_causal_mask),
+                ("sliding_attention", create_sliding_window_causal_mask),
+            ):
+                if kind in config.layer_types:
+                    model_mask[kind] = make_mask(
+                        config=config, inputs_embeds=hidden, attention_mask=attention_mask,
+                        cache=past, position_ids=positions, layer_idx=config.layer_types.index(kind),
+                    )
         output = self.transformer(
             inputs_embeds=hidden,
-            attention_mask=attention_mask,
+            attention_mask=model_mask,
             use_cache=cache_state is not None,
-            past_key_values=cache_state.get("past_key_values") if cache_state is not None else None,
+            past_key_values=past,
             return_dict=True,
+            **position_args,
         )
         if cache_state is not None:
             cache_state["past_key_values"] = output.past_key_values

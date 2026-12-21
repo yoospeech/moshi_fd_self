@@ -161,6 +161,33 @@ class ModelTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "expected"):
                 load_config(args)
 
+    @torch.inference_mode()
+    def test_lfm3_cached_frames_across_sliding_window(self):
+        from transformers import Lfm3Config, Lfm3ForCausalLM
+
+        torch.manual_seed(7)
+        with tempfile.TemporaryDirectory() as directory:
+            Lfm3ForCausalLM(Lfm3Config(
+                vocab_size=32, hidden_size=32, intermediate_size=64,
+                num_attention_heads=2, num_key_value_heads=1, head_dim=16,
+                num_hidden_layers=4, sliding_window=4, pad_token_id=0,
+                layer_types=["conv", "full_attention", "conv", "sliding_attention"],
+            )).save_pretrained(directory)
+            cfg = FullDuplexConfig(
+                temporal_model=directory, text_card=34, text_padding_id=32,
+                text_epad_id=33, audio_card=16, depformer_dim=32,
+                depformer_heads=4, depformer_layers=1, depformer_ffn_dim=64,
+            )
+            model = MoshiFullDuplexModel(cfg, device="cpu", dtype=torch.float32).eval()
+            frames = torch.randint(0, 16, (1, model.num_codebooks, 12))
+            frames[:, :, 3:5] = model.zero_token_id
+            expected, logits = model.forward_text(frames)
+            cache = {}
+            for index in range(frames.shape[-1]):
+                hidden, scores = model.forward_text(frames[:, :, index:index + 1], cache_state=cache)
+                torch.testing.assert_close(hidden[:, 0], expected[:, index], atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(scores[:, :, 0], logits[:, :, index], atol=1e-5, rtol=1e-5)
+
     def test_inference_training_parity_and_gradients(self):
         torch.manual_seed(7)
         with tempfile.TemporaryDirectory() as directory:

@@ -1,5 +1,7 @@
 # Moshi Full-Duplex Fine-Tuning with EmiliaDuplex
 
+[SpokenQA 실험 결과](docs/spokenqa-results.md) · [검증 계획](docs/spokenqa-evaluation.md)
+
 Train a model to generate assistant speech and text while listening to a user.
 This guide uses English EmiliaDuplex conversations, an LFM3-1.7B text backbone
 and a Moshi Depth Transformer. The trainer reads stereo FLAC directly from

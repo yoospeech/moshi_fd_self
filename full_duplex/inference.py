@@ -123,7 +123,7 @@ def fit_duration(waveform: torch.Tensor, sample_rate: int, seconds: float | None
 
 
 def load_user_waveform(path: Path, channel: int, sample_rate: int) -> torch.Tensor:
-    wav, _ = sphn.read(path, sample_rate=sample_rate)
+    wav, source_rate = sphn.read(path)
     if wav.ndim == 1:
         if channel != 0:
             print(f"warning: mono input; using channel 0 instead of requested {channel}")
@@ -132,7 +132,12 @@ def load_user_waveform(path: Path, channel: int, sample_rate: int) -> torch.Tens
         if channel >= wav.shape[0]:
             raise ValueError(f"{path}: missing channel {channel}; shape={wav.shape}")
         selected = wav[channel]
-    return torch.from_numpy(selected).float().clamp(-1.0, 1.0)
+    waveform = torch.from_numpy(selected).float()
+    if source_rate != sample_rate:
+        from torchaudio.functional import resample
+
+        waveform = resample(waveform, source_rate, sample_rate)
+    return waveform.clamp(-1.0, 1.0)
 
 
 @torch.inference_mode()

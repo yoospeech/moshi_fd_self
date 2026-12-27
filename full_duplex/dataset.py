@@ -167,8 +167,13 @@ class AlignedAudioDataset(Dataset[dict[str, Any]]):
         tokens = [self.text_padding_id] * frame_length
         pending: deque[int] = deque()
         last_word_end = -1
+        def encode_word(word: str) -> list[int]:
+            if getattr(self, "word_prefix_space", False):
+                return self._word_tokens(word)
+            return self.tokenizer.encode(word, add_special_tokens=False)
+
         words = [
-            (self.tokenizer.encode(str(word).strip(), add_special_tokens=False),
+            (encode_word(str(word).strip()),
              float(times[0]), float(times[1]))
             for word, times, _speaker in sorted(alignments, key=lambda item: float(item[1][0]))
             if float(times[0]) < float(times[1])

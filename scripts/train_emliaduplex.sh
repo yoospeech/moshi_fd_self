@@ -4,7 +4,7 @@ set -euo pipefail
 export NO_TORCH_COMPILE=1
 export NO_CUDA_GRAPH=1
 export USE_HUB_KERNELS=NO
-export OMP_NUM_THREADS=0
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export PYTORCH_ALLOC_CONF=expandable_segments:True
 
 output="${TRAIN_OUTPUT:-runs/lfm3_emilia_en_moshi_alignment}"
@@ -75,6 +75,6 @@ train_args=(
 )
 
 mkdir -p "$output"
-/home/ysw/Documents/anaconda3/envs/moshi_finetune/bin/python \
-  -u -m torch.distributed.run --standalone --nproc_per_node=1 \
+"${TRAIN_PYTHON:-/home/ysw/Documents/anaconda3/envs/moshi_finetune/bin/python}" \
+  -u -m torch.distributed.run --standalone --nproc_per_node="${TRAIN_NPROC:-1}" \
   train_full_duplex.py "${train_args[@]}" "$@" 2>&1 | tee -a "$output/train.log"

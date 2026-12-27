@@ -155,6 +155,11 @@ def parse_args() -> argparse.Namespace:
         default=0.5,
         help="PAD loss weight relative to non-PAD text tokens (default: 0.5)",
     )
+    parser.add_argument("--adaptive-pad-weight", action=argparse.BooleanOptionalAction, default=False,
+                        help="Balance PAD and non-PAD targets by their per-microbatch counts")
+    parser.add_argument("--exclude-assistant-audio", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--random-text-head", action="store_true")
+    parser.add_argument("--text-mask-probability", type=float, default=0.3)
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--tensorboard-dir")
@@ -337,6 +342,7 @@ def evaluate(
                 streams,
                 text_padding_id=text_padding_id,
                 text_padding_weight=config.text_padding_weight,
+                adaptive_pad_weight=config.adaptive_pad_weight,
                 audio_logits=audio_logits,
                 audio_mask=audio_mask,
                 audio_loss_weight=config.audio_loss_weight,
@@ -461,7 +467,10 @@ def run_training() -> None:
         text_loss_weight=args.text_loss_weight,
         semantic_loss_weight=args.semantic_loss_weight,
         text_padding_weight=args.text_padding_weight,
-        text_mask_probability=0.3,
+        text_mask_probability=args.text_mask_probability,
+        adaptive_pad_weight=args.adaptive_pad_weight,
+        exclude_assistant_audio=args.exclude_assistant_audio,
+        random_text_head=args.random_text_head,
         text_mask_excluded_ids=list(tokenizer.all_special_ids),
     )
     if saved_config is not None:
@@ -524,6 +533,7 @@ def run_training() -> None:
         config.text_loss_weight,
         config.audio_loss_weight,
         config.semantic_loss_weight,
+        adaptive_pad_weight=config.adaptive_pad_weight,
     )
     if world_size > 1:
         # The backbone's own token embedding is bypassed by inputs_embeds.

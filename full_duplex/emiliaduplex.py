@@ -28,20 +28,25 @@ class EmiliaDuplexDataset(AlignedAudioDataset, dataset_name="emiliaduplex"):
                             help="estimate the first epoch order for an old single-GPU EmiliaDuplex run")
         parser.add_argument("--emiliaduplex-root", help="EmiliaDuplex Parquet directory")
         parser.add_argument("--emiliaduplex-language", help="keep rows with this language code")
+        parser.add_argument("--emiliaduplex-word-prefix-space", action="store_true",
+                            help="Prepend one space when encoding each aligned word")
         parser.add_argument("--emiliaduplex-use-turn-text", action="store_true",
                             help="force-align supervised assistant turns")
 
     @staticmethod
     def validate_arguments(args, selected):
         if not selected and (args.emiliaduplex_use_turn_text or args.emiliaduplex_language
-                             or args.reconstruct_order):
+                             or args.reconstruct_order or args.emiliaduplex_word_prefix_space):
             raise SystemExit("EmiliaDuplex options require EmiliaDuplex data")
         if args.emiliaduplex_use_turn_text and args.crop_seconds is not None:
             raise SystemExit("--crop-seconds cannot be combined with --emiliaduplex-use-turn-text")
 
     @staticmethod
     def dataset_options(args):
-        return dict(language=args.emiliaduplex_language, use_turn_text=args.emiliaduplex_use_turn_text)
+        options = dict(language=args.emiliaduplex_language, use_turn_text=args.emiliaduplex_use_turn_text)
+        if args.emiliaduplex_word_prefix_space:
+            options["word_prefix_space"] = True
+        return options
 
     def prepare_legacy_sample(self, item, alignments):
         """The original trainer kept every row and ignored missing timestamps."""
@@ -63,7 +68,8 @@ class EmiliaDuplexDataset(AlignedAudioDataset, dataset_name="emiliaduplex"):
         return cls.required_columns <= set(pq.read_schema(file).names)
 
     def __init__(self, root, tokenizer, *, text_padding_id, text_epad_id,
-                 limit=None, crop_seconds=None, use_turn_text=False, language=None, **filter_options):
+                 limit=None, crop_seconds=None, use_turn_text=False, language=None,
+                 word_prefix_space=False, **filter_options):
         import pyarrow.parquet as pq
 
         self.alignment_filter = AlignmentFilter(**filter_options)
@@ -84,6 +90,7 @@ class EmiliaDuplexDataset(AlignedAudioDataset, dataset_name="emiliaduplex"):
             raise ValueError(f"no Parquet files under {self.root}")
         self.crop_seconds = crop_seconds
         self.use_turn_text = use_turn_text
+        self.word_prefix_space = word_prefix_space
         self.language = language
         self.entries = []
         self.original_size = 0

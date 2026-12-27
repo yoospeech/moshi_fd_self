@@ -41,6 +41,9 @@ class FullDuplexConfig:
     text_loss_weight: float = 1.0
     semantic_loss_weight: float = 100.0
     text_padding_weight: float = 0.5
+    adaptive_pad_weight: bool = False
+    exclude_assistant_audio: bool = False
+    random_text_head: bool = False
     text_padding_id: int = 49152
     text_epad_id: int = 49153
     text_mask_probability: float = 0.0
@@ -160,6 +163,13 @@ class MoshiFullDuplexModel(LMModel):
     def _seed_text_from_pretrained(self, pretrained_lm: nn.Module) -> None:
         """Seed both text projections, preserving new PAD/EPAD/INIT rows."""
         source_embedding = pretrained_lm.get_input_embeddings().weight
+        if self.full_duplex_config.random_text_head:
+            rows = min(source_embedding.shape[0], self.text_emb.weight.shape[0],
+                       self.full_duplex_config.text_padding_id,
+                       self.full_duplex_config.text_epad_id)
+            with torch.no_grad():
+                self.text_emb.weight[:rows].copy_(source_embedding[:rows])
+            return
         source_head = pretrained_lm.get_output_embeddings()
         if source_head is None:
             raise ValueError('the pretrained causal LM must expose output embeddings')
@@ -209,12 +219,15 @@ class MoshiFullDuplexModel(LMModel):
             text_hidden = text_hidden.masked_fill(text_input_mask.unsqueeze(-1), 0)
         audio_hidden = torch.zeros_like(text_hidden)
         for index, embedding in enumerate(self.emb):
+            if self.full_duplex_config.exclude_assistant_audio and index < self.full_duplex_config.num_codebooks:
+                continue
             audio_hidden = audio_hidden + embedding(sequence[:, index + self.audio_offset])
         if sum_condition is not None:
             audio_hidden = audio_hidden + sum_condition.to(audio_hidden)
 
         hidden = text_hidden + audio_hidden
-        audio_mask = (sequence[:, self.audio_offset:] != self.zero_token_id).any(dim=1)
+        offset = self.user_audio_offset if self.full_duplex_config.exclude_assistant_audio else self.audio_offset
+        audio_mask = (sequence[:, offset:] != self.zero_token_id).any(dim=1)
         attention_mask = audio_mask | (sequence[:, 0] != self.zero_token_id)
         if cache_state is not None:
             previous_mask = cache_state.get("attention_mask")
@@ -344,6 +357,7 @@ def masked_multistream_loss(
     *,
     text_padding_id: int | None = None,
     text_padding_weight: float = 0.5,
+    adaptive_pad_weight: bool = False,
     audio_logits: torch.Tensor | None = None,
     audio_mask: torch.Tensor | None = None,
     audio_loss_weight: float = 1.0,
@@ -360,12 +374,21 @@ def masked_multistream_loss(
         targets = text_targets[:, channel][mask]
         losses = nn.functional.cross_entropy(logits, targets, reduction="none")
         if text_padding_id is not None:
-            weights = torch.where(
-                targets == text_padding_id,
-                losses.new_tensor(text_padding_weight),
-                losses.new_tensor(1.0),
-            )
-            channel_loss = (losses * weights).sum() / weights.sum()
+            is_pad = targets == text_padding_id
+            pad_weight = losses.new_tensor(text_padding_weight)
+            if adaptive_pad_weight:
+                pad_count = is_pad.sum()
+                non_pad_count = targets.numel() - pad_count
+                ratio = non_pad_count / pad_count.clamp_min(1)
+                # Keep PAD supervision in nearly silent and all-PAD batches.
+                pad_weight = torch.where(
+                    (pad_count > 0) & (non_pad_count > 0),
+                    ratio.clamp(0.1, 1.0),
+                    pad_weight,
+                )
+                metrics[f"{name}/pad_loss_weight"] = pad_weight.detach()
+            weights = torch.where(is_pad, pad_weight, 1.0)
+            channel_loss = (losses * weights).sum() / weights.sum().clamp_min(1e-12)
         else:
             channel_loss = losses.mean()
         predictions = logits.argmax(dim=-1)

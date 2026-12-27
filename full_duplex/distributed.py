@@ -39,12 +39,13 @@ class TrainingObjective(nn.Module):
 
     def __init__(
         self, model, padding_id, padding_weight, text_loss_weight,
-        audio_loss_weight, semantic_loss_weight
+        audio_loss_weight, semantic_loss_weight, *, adaptive_pad_weight=False
     ):
         super().__init__()
         self.model = model
         self.padding_id = padding_id
         self.padding_weight = padding_weight
+        self.adaptive_pad_weight = adaptive_pad_weight
         self.text_loss_weight = text_loss_weight
         self.audio_loss_weight = audio_loss_weight
         self.semantic_loss_weight = semantic_loss_weight
@@ -57,6 +58,7 @@ class TrainingObjective(nn.Module):
             text_logits, text_mask, streams,
             text_padding_id=self.padding_id,
             text_padding_weight=self.padding_weight,
+            adaptive_pad_weight=self.adaptive_pad_weight,
             text_loss_weight=self.text_loss_weight,
             audio_logits=audio_logits,
             audio_mask=audio_mask,

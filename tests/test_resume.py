@@ -24,7 +24,7 @@ class TinyModel(torch.nn.Module):
 
 
 class Objective(torch.nn.Module):
-    def __init__(self, model, *args):
+    def __init__(self, model, *args, adaptive_pad_weight=False):
         super().__init__()
         self.model = model
 

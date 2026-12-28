@@ -156,7 +156,7 @@ def write_json(path, data):
     atomic_write(path, lambda tmp: tmp.write_text(json.dumps(data, indent=2), encoding="utf-8"))
 
 
-def save_checkpoint(model, optimizer, step, output, *, progress, split, settings, device, pending=None):
+def save_checkpoint(model, optimizer, step, output, *, progress, split, settings, device, pending=None, assistant_only_weight=0.0):
     """Called by every rank, only after an optimizer update."""
     states = [dict(rng=rng_state(device), pending=pending or [])]
     if dist.is_initialized():
@@ -168,6 +168,7 @@ def save_checkpoint(model, optimizer, step, output, *, progress, split, settings
     config = model.checkpoint_metadata()
     package = dict(model=model.state_dict(), optimizer=optimizer.state_dict(), step=step,
                    optimizer_type=optimizer_name(optimizer), config=config, split=split,
-                   progress=progress, settings=settings, rank_states=states)
+                   progress=progress, settings=settings, rank_states=states,
+                   assistant_only_weight=assistant_only_weight)
     write_json(output / "config.json", config)
     atomic_write(output / f"checkpoint_{step:08d}.pt", lambda tmp: torch.save(package, tmp))

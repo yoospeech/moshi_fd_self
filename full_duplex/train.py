@@ -160,6 +160,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--exclude-assistant-audio", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--random-text-head", action="store_true")
     parser.add_argument("--text-mask-probability", type=float, default=0.3)
+    parser.add_argument("--assistant-only-weight", type=float,
+                        help="Extra language loss on each example's compact assistant text")
+    parser.add_argument("--resume-text-mask-probability", type=float,
+                        help="Override the saved masking probability when resuming")
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--tensorboard-dir")
@@ -388,6 +392,9 @@ def run_training() -> None:
     pending = []
     start_step = 0
     saved_split = saved_rng = saved_config = None
+    resume_mask = getattr(args, "resume_text_mask_probability", None)
+    if resume_mask is not None and (not args.resume or not 0 <= resume_mask <= 1):
+        raise ValueError("--resume-text-mask-probability requires --resume and a value in [0, 1]")
     legacy = getattr(args, "reconstruct_order", False)
     if legacy and not args.resume:
         raise ValueError("--legacy-emilia-order requires --resume")
@@ -422,6 +429,13 @@ def run_training() -> None:
         existing = Path(args.output).glob("checkpoint_[0-9]*.pt")
         if any(int(f.stem[11:]) > start_step for f in existing if f.stem[11:].isdigit()):
             raise ValueError("output has newer checkpoints; choose a separate --output")
+    aux_weight = getattr(args, "assistant_only_weight", None)
+    if aux_weight is None:
+        aux_weight = package.get("assistant_only_weight", 0.0) if args.resume else 0.0
+    if not 0 <= aux_weight < float("inf") or (aux_weight and args.text_only_fraction):
+        raise ValueError("Use a finite nonnegative assistant-only weight and set text-only-fraction to 0 for paired training")
+    if primary:
+        print(f"assistant_only_weight={aux_weight}", flush=True)
     torch.manual_seed(args.seed)
     dtype = torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
 
@@ -477,6 +491,8 @@ def run_training() -> None:
         if saved_config.text_card != config.text_card:
             raise ValueError("resume tokenizer vocabulary differs from the checkpoint")
         config = saved_config
+        if resume_mask is not None:
+            config.text_mask_probability = resume_mask
         config.temporal_model = model_name
         config.trust_remote_code = trust_remote_code
     model = MoshiFullDuplexModel(config, dtype=dtype, device=device)
@@ -700,12 +716,20 @@ def run_training() -> None:
             local_step = step - start_step
             sync = (local_step + 1) % args.grad_accum == 0 or step + 1 == target_steps
             accumulation_size = min(args.grad_accum, target_steps - step + local_step % args.grad_accum)
+            if aux_weight:
+                with objective.no_sync() if world_size > 1 else contextlib.nullcontext():
+                    with autocast:
+                        aux_loss = objective(streams, assistant_only=True)
+                    (aux_loss * (aux_weight / accumulation_size)).backward()
             sync_context = objective.no_sync() if world_size > 1 and not sync else contextlib.nullcontext()
             with sync_context:
                 with autocast:
                     loss, metrics = objective(streams)
                     scaled_loss = loss / accumulation_size
                 scaled_loss.backward()
+            if aux_weight:
+                metrics["loss/assistant_only"] = aux_loss.detach()
+                metrics["loss/total"] = metrics["loss/total"] + aux_weight * aux_loss.detach()
 
             if sync:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -726,6 +750,8 @@ def run_training() -> None:
                     f"assistant_audio={metrics['loss/assistant_audio'].item():.4f} "
                     if "loss/assistant_audio" in metrics else ""
                 )
+                if aux_weight:
+                    audio_log += f"assistant_only={metrics['loss/assistant_only'].item():.4f} "
                 rq_log = " ".join(
                     f"assistant_rq_accuracy_{rq}={metrics[f'assistant_rq_accuracy_{rq}'].item():.3f}"
                     for rq in range(1, config.num_codebooks + 1)
@@ -781,7 +807,7 @@ def run_training() -> None:
                               offset=train_sampler.offset + (batches.consumed if online else consumed),
                               legacy_alignment=legacy)
                 save_checkpoint(model, optimizer, step, output_dir, progress=cursor,
-                                split=split, settings=settings, device=device,
+                                split=split, settings=settings, device=device, assistant_only_weight=aux_weight,
                                 pending=batches.pending if online else None)
                 save_due = False
             if step >= target_steps:

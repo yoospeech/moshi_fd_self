@@ -22,7 +22,7 @@ from .sampling import add_repetition_args, repetition_kwargs, make_repetition_hi
 from moshi.models import loaders as moshi_loaders
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     add_repetition_args(parser)
     parser.add_argument("--checkpoint", required=True)
@@ -70,7 +70,7 @@ def parse_args() -> argparse.Namespace:
         help="stereo WAV path (assistant ch0, user ch1); defaults to JSON path with .wav",
     )
     parser.add_argument("--seed", type=int, default=42)
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def load_config(args: argparse.Namespace) -> FullDuplexConfig:
@@ -530,8 +530,12 @@ def load_runtime(args):
 
 def main() -> None:
     args = parse_args()
+    predict(args, load_runtime(args))
+
+
+def predict(args, runtime):
     penalties = repetition_kwargs(args)
-    config, tokenizer, model, mimi, checkpoint_step = load_runtime(args)
+    config, tokenizer, model, mimi, checkpoint_step = runtime
     mimi_device = next(mimi.parameters()).device
 
     waveform = load_user_waveform(Path(args.audio), args.user_channel, mimi.sample_rate)

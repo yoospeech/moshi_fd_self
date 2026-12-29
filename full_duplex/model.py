@@ -48,6 +48,7 @@ class FullDuplexConfig:
     text_epad_id: int = 49153
     text_mask_probability: float = 0.0
     text_mask_excluded_ids: list[int] | None = None
+    continuation_tts: bool = False
 
     @property
     def text_delay_steps(self) -> int:
@@ -212,22 +213,40 @@ class MoshiFullDuplexModel(LMModel):
         if codebooks != self.num_codebooks:
             raise ValueError(f"expected {self.num_codebooks} streams, got {codebooks}")
 
+        # The depth head consumes the TTS state and the current text token.
+        # Each temporal pass sees only its own audio history and the same past text.
+        if self.full_duplex_config.continuation_tts:
+            continuation_cache = cache_state.setdefault("continuation", {}) if cache_state is not None else None
+            tts_cache = cache_state.setdefault("tts", {}) if cache_state is not None else None
+            continuation = self._temporal_pass(
+                sequence, self.user_audio_offset, self.num_codebooks, continuation_cache,
+                text_input_mask, sum_condition,
+            )
+            temporal = self._temporal_pass(
+                sequence, self.audio_offset, self.user_audio_offset, tts_cache, None, sum_condition,
+            )
+        else:
+            start = self.user_audio_offset if self.full_duplex_config.exclude_assistant_audio else self.audio_offset
+            temporal = continuation = self._temporal_pass(
+                sequence, start, self.num_codebooks, cache_state, text_input_mask, sum_condition,
+            )
+        return temporal, self.text_linear(continuation).unsqueeze(1)
+
+    def _temporal_pass(self, sequence, start_channel, end_channel, cache_state, text_input_mask, sum_condition):
         text_hidden = self.text_emb(sequence[:, 0])
         if text_input_mask is not None:
             if text_input_mask.shape != sequence[:, 0].shape or text_input_mask.dtype != torch.bool:
                 raise ValueError('text_input_mask must be boolean [batch, frames]')
             text_hidden = text_hidden.masked_fill(text_input_mask.unsqueeze(-1), 0)
         audio_hidden = torch.zeros_like(text_hidden)
-        for index, embedding in enumerate(self.emb):
-            if self.full_duplex_config.exclude_assistant_audio and index < self.full_duplex_config.num_codebooks:
-                continue
-            audio_hidden = audio_hidden + embedding(sequence[:, index + self.audio_offset])
+        for channel in range(start_channel, end_channel):
+            embedding = self.emb[channel - self.audio_offset]
+            audio_hidden = audio_hidden + embedding(sequence[:, channel])
         if sum_condition is not None:
             audio_hidden = audio_hidden + sum_condition.to(audio_hidden)
 
         hidden = text_hidden + audio_hidden
-        offset = self.user_audio_offset if self.full_duplex_config.exclude_assistant_audio else self.audio_offset
-        audio_mask = (sequence[:, offset:] != self.zero_token_id).any(dim=1)
+        audio_mask = (sequence[:, start_channel:end_channel] != self.zero_token_id).any(dim=1)
         attention_mask = audio_mask | (sequence[:, 0] != self.zero_token_id)
         if cache_state is not None:
             previous_mask = cache_state.get("attention_mask")
@@ -267,9 +286,7 @@ class MoshiFullDuplexModel(LMModel):
         if cache_state is not None:
             cache_state["past_key_values"] = output.past_key_values
             cache_state["attention_mask"] = attention_mask
-        temporal_hidden = output.last_hidden_state
-        text_logits = self.text_linear(temporal_hidden)
-        return temporal_hidden, text_logits.unsqueeze(1)
+        return output.last_hidden_state
 
     def forward_assistant_audio_training(
         self, sequence: torch.Tensor, temporal_state: torch.Tensor,

@@ -160,6 +160,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--exclude-assistant-audio", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--random-text-head", action="store_true")
     parser.add_argument("--text-mask-probability", type=float, default=0.3)
+    parser.add_argument("--continuation-tts", action="store_true",
+                        help="Separate user-conditioned text and assistant-conditioned codec predictions")
     parser.add_argument("--assistant-only-weight", type=float,
                         help="Extra language loss on each example's compact assistant text")
     parser.add_argument("--resume-text-mask-probability", type=float,
@@ -495,6 +497,17 @@ def run_training() -> None:
             config.text_mask_probability = resume_mask
         config.temporal_model = model_name
         config.trust_remote_code = trust_remote_code
+    if getattr(args, "continuation_tts", False):
+        if (saved_config and not config.continuation_tts
+                and Path(args.output).resolve() == args.resume.resolve().parent):
+            raise ValueError("Use a separate output directory when branching from joint training")
+        config.continuation_tts = True
+    if config.continuation_tts:
+        if aux_weight or args.text_only_fraction or config.exclude_assistant_audio or config.text_mask_probability:
+            raise ValueError("Continuation/TTS requires both audio streams, zero masking and no auxiliary loss")
+        if config.text_loss_weight <= 0 or config.audio_loss_weight <= 0:
+            raise ValueError("Continuation/TTS requires positive text and codec loss weights")
+        print(f"Continuation/TTS: text={config.text_loss_weight}, codec={config.audio_loss_weight}", flush=True)
     model = MoshiFullDuplexModel(config, dtype=dtype, device=device)
     if args.resume:
         model.load_state_dict(package.pop("model"), strict=True)

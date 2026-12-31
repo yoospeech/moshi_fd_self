@@ -158,9 +158,45 @@ class AlignedAudioDataset(Dataset[dict[str, Any]]):
         if reason:
             return reason, None
         frames = max(1, math.ceil(duration*self.frame_rate))
-        tokens = self._moshi_text_stream(alignments, frames)
+        if getattr(self, "nu_dialogue", False):
+            try:
+                tokens = self._nu_text_stream(alignments, frames)
+            except TextAlignmentCollision:
+                return "text_overflow", None
+        else:
+            tokens = self._moshi_text_stream(alignments, frames)
         return None, {**item, 'assistant_text_tokens':tokens,
                       'audio_frame_length':frames, 'assistant_text_frame_length':tokens.numel()}
+
+    def _nu_text_stream(self, alignments, frame_length):
+        """Interpolate word times, then schedule whole-transcript tokens on Mimi's clock."""
+        words = []
+        starts = []
+        for word, times, _ in sorted(alignments, key=lambda item: float(item[1][0])):
+            # Like nu-dialogue, include the leading space in the next word's duration.
+            piece = (" " if words else "") + word.strip()
+            start, end = map(float, times)
+            words.append(piece)
+            starts.extend(start + (end - start) * i / len(piece) for i in range(len(piece)))
+
+        tokens = [self.text_padding_id] * frame_length
+        if not words:
+            return torch.tensor(tokens, dtype=torch.long)
+        encoded = self.tokenizer("".join(words), add_special_tokens=False,
+                                 return_offsets_mapping=True)
+        cursor = 0
+        for token, (begin, end) in zip(encoded["input_ids"], encoded["offset_mapping"], strict=True):
+            if not 0 <= begin < end <= len(starts):
+                raise ValueError(f"Invalid tokenizer character span {(begin, end)}")
+            frame = max(cursor, math.floor(starts[begin] * self.frame_rate))
+            if frame >= frame_length:
+                # Keep the audio clock fixed and never train on silently truncated text.
+                raise TextAlignmentCollision("transcript exceeds available audio frames")
+            if frame > cursor:
+                tokens[frame - 1] = self.text_epad_id
+            tokens[frame] = token
+            cursor = frame + 1
+        return torch.tensor(tokens, dtype=torch.long)
 
     def _moshi_text_stream(self, alignments: list[Any], frame_length: int) -> torch.Tensor:
         """Match moshi-finetune's default fixed-clock word interleaver."""

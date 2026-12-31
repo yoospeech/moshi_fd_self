@@ -160,6 +160,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--exclude-assistant-audio", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--random-text-head", action="store_true")
     parser.add_argument("--text-mask-probability", type=float, default=0.3)
+    parser.add_argument("--nu-dialogue", action="store_true",
+                        help="Align whole-transcript token offsets to online word timestamps")
     parser.add_argument("--continuation-tts", action="store_true",
                         help="Separate user-conditioned text and assistant-conditioned codec predictions")
     parser.add_argument("--assistant-only-weight", type=float,
@@ -291,28 +293,20 @@ def online_streams(
         acoustic_mask = acoustic_mask.to(device=device, dtype=torch.bool)
         if acoustic_mask.shape != (audio_codes.shape[0],):
             raise ValueError("acoustic_mask must have one boolean value per sample")
-    for index, (audio_frames, assistant_text_frames) in enumerate(
-        zip(
-            audio_frame_lengths,
-            assistant_text_frame_lengths,
-            strict=True,
-        )
-    ):
-        valid_audio_frames = min(audio_frames, audio_codes.shape[-1])
-        streams[index, 0, :assistant_text_frames] = assistant_text_tokens[
-            index, :assistant_text_frames
-        ]
-        streams[
-            index, 0, assistant_text_frames : assistant_text_frames + tail
-        ] = config.text_padding_id
-        if acoustic_mask[index]:
-            valid_assistant_frames = min(audio_frames, assistant_codes.shape[-1])
-            streams[index, 1 : 1 + config.num_codebooks, :valid_assistant_frames] = assistant_codes[
-                index, :, :valid_assistant_frames
-            ]
-            streams[index, 1 + config.num_codebooks :, :valid_audio_frames] = audio_codes[
-                index, :, :valid_audio_frames
-            ]
+    # Right-pad each row with ignored IDs. The delay tail is supervised text
+    # PAD, while audio is delayed exactly once by forward_training.
+    frames = torch.arange(total_frames, device=device)[None, :]
+    text_end = batch["assistant_text_frame_lengths"].to(device)[:, None]
+    audio_end = batch["audio_frame_lengths"].to(device)[:, None]
+    streams[:, 0, :assistant_text_tokens.size(1)] = assistant_text_tokens
+    streams[:, 0].masked_fill_((frames >= text_end) & (frames < text_end + tail),
+                               config.text_padding_id)
+    streams[:, 0].masked_fill_(frames >= text_end + tail, -1)
+    width = audio_codes.size(-1)
+    valid = (frames[:, :width] < audio_end) & acoustic_mask[:, None]
+    streams[:, 1:1 + config.num_codebooks, :width] = assistant_codes
+    streams[:, 1 + config.num_codebooks:, :width] = audio_codes
+    streams[:, 1:, :width].masked_fill_(~valid[:, None, :], -1)
     return streams
 
 
@@ -375,6 +369,8 @@ def main() -> None:
 def run_training() -> None:
     args = parse_args()
     sources = resolve_sources(args)
+    if args.nu_dialogue and (not args.online_extraction or args.reconstruct_order):
+        raise ValueError("--nu-dialogue requires online extraction without legacy reconstruction")
     if not 0.0 <= args.text_only_fraction <= 1.0:
         raise ValueError("text-only-fraction must be between 0 and 1")
     if args.text_only_fraction > 0 and args.batch_size < 2:
@@ -613,6 +609,11 @@ def run_training() -> None:
             raise SystemExit("--manifest or --dataset is required unless --smoke-test is used")
         adapters = build_datasets(args, sources, tokenizer, config)
         dataset = adapters[0]
+        if args.nu_dialogue:
+            if not tokenizer.is_fast:
+                raise ValueError("--nu-dialogue requires a fast tokenizer with character offsets")
+            dataset.nu_dialogue = True
+            print(f"nu-dialogue alignment, {1 + 2 * config.num_codebooks} streams")
         for source_dataset in adapters:
             print(
                 f"dataset filter: original={source_dataset.original_size} kept={len(source_dataset)} "

@@ -59,10 +59,12 @@ def training_settings(args, world_size):
             "min_duration", "max_duration", "min_words", "min_words_per_second",
             "max_words_per_second", "min_speech_coverage", "max_speech_coverage",
             "text_only_fraction", "seed", "mimi_chunk_seconds")
-    return dict(world_size=world_size, **{key: getattr(args, key) for key in keys})
+    return dict(world_size=world_size, nu_dialogue=getattr(args, "nu_dialogue", False),
+                **{key: getattr(args, key) for key in keys})
 
 
 def check_settings(saved, current):
+    saved = {"nu_dialogue": False, **saved}
     different = [key for key in current if saved.get(key) != current[key]]
     if different:
         raise ValueError("resume settings changed: " + ", ".join(different))
